@@ -54,6 +54,8 @@ _TOOLTIPS: dict[str, str] = {
     "Prognose Brutto": "Prognostizierter Jahresumsatz brutto: Prognose netto zuzueglich MwSt.",
     "Gebucht": "Arbeitstage des Monats mit mindestens einer Buchung, von allen Arbeitstagen.",
     "Fehlt": "Arbeitstage des Monats noch ganz ohne Buchung.",
+    "Forecast": "Planungsmodus: gebuchte Stunden plus der offene Rest der Planung.",
+    "Forecast netto": "Planungsmodus: Forecast-Stunden x Stundensatz.",
 }
 # Der Differenz-Abschnitt hat kein Label - sein Tooltip haengt am Sonderschluessel.
 _DIFF_TOOLTIP = "Differenz Ist zu Soll (+ Ueberstunden, - noch fehlend)."
@@ -111,6 +113,26 @@ def build_summary_segments(
         segments.append(_seg("Brutto", format_eur(brutto)))
 
     return segments
+
+
+def forecast_segments(total_hours: float, hourly_rate: float, compact: bool = False) -> list[SummarySegment]:
+    """Abschnitte des Planungsmodus: Forecast-Stunden und, mit Stundensatz, der Betrag netto.
+
+    Args:
+        total_hours: Gebucht plus offener Rest der Planung.
+        hourly_rate: Stundensatz, 0 = kein Betrag.
+        compact: Stunden und Betrag in einem Abschnitt - für die volle Leiste der Jahresansicht.
+
+    Returns:
+        Die Abschnitte für die Leiste.
+    """
+    hours = f"{format_number(total_hours)} h"
+    if hourly_rate <= 0:
+        return [_seg("Forecast", hours)]
+    netto = format_eur(total_hours * hourly_rate)
+    if compact:
+        return [_seg("Forecast", f"{hours} / {netto}")]
+    return [_seg("Forecast", hours), _seg("Forecast netto", netto)]
 
 
 class RatioBar(QWidget):
@@ -205,13 +227,19 @@ class SummaryBar(QWidget):
 
     # --- Ansichten ------------------------------------------------------
 
-    def show_list(self, timesheet: Timesheet | None, settings: Settings, target_workdays: int) -> None:
-        """Liste: volle Summenleiste, Fortschritt Ist gegen Soll."""
+    def show_list(
+        self,
+        timesheet: Timesheet | None,
+        settings: Settings,
+        target_workdays: int,
+        extra: list[SummarySegment] | None = None,
+    ) -> None:
+        """Liste: volle Summenleiste, Fortschritt Ist gegen Soll. ``extra`` haengt hinten an."""
         if timesheet is None:
             self.clear()
             return
         target = target_workdays * settings.hours_per_day
-        segments = build_summary_segments(timesheet, settings, target_workdays)
+        segments = build_summary_segments(timesheet, settings, target_workdays) + list(extra or [])
         self._render(self._colour_ist(segments, timesheet.total_hours, target))
         self._set_ratio(timesheet.total_hours, target)
 
@@ -222,6 +250,7 @@ class SummaryBar(QWidget):
         total_hours: float,
         target_hours: float,
         missing_days: int,
+        extra: list[SummarySegment] | None = None,
     ) -> None:
         """Kalender: gebuchte Arbeitstage, Ist/Soll; Fortschritt = gebuchte Tage."""
         segments = [
@@ -231,6 +260,7 @@ class SummaryBar(QWidget):
         ]
         if missing_days > 0:
             segments.append(_seg("Fehlt", f"{missing_days} Tage"))
+        segments += list(extra or [])
         self._render(self._colour_ist(segments, total_hours, target_hours))
         self._set_ratio(booked_days, total_workdays)
 
@@ -243,6 +273,7 @@ class SummaryBar(QWidget):
         manual: float = 0.0,
         hourly_rate: float = 0.0,
         vat_rate: float = 0.0,
+        extra: list[SummarySegment] | None = None,
     ) -> None:
         """Jahr: Ist, davon manuell, Soll, Verbleibend, Prognose und die Umsatz-Summen.
 
@@ -268,6 +299,7 @@ class SummaryBar(QWidget):
                 _seg("Prognose Netto", format_eur(forecast_netto)),
                 _seg("Prognose Brutto", format_eur(forecast_netto * factor)),
             ]
+        segments += list(extra or [])
         self._render(self._colour_ist(segments, actual, target))
         self._set_ratio(actual, target)
 

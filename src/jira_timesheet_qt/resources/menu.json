@@ -135,6 +135,19 @@
             ]
           },
           {
+            "id": "act.view.forecast",
+            "type": "action",
+            "command": "view.forecast",
+            "title": "cmd.view.forecast",
+            "icon": "mdi6.calendar-clock",
+            "shortcut": "Ctrl+Shift+F",
+            "checkable": true,
+            "surfaces": [
+              "menu",
+              "toolbar"
+            ]
+          },
+          {
             "id": "sep.view.2",
             "type": "separator"
           },

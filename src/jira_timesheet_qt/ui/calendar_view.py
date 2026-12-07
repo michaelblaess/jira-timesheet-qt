@@ -35,6 +35,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QToolTip, QWidget
 
 from jira_timesheet_qt.models.timesheet import Timesheet, WorklogEntry
+from jira_timesheet_qt.services.forecast import open_rest
 from jira_timesheet_qt.services.holiday_service import HolidayService
 from jira_timesheet_qt.ui.theme import Mode, Palette, palette_for
 
@@ -63,6 +64,15 @@ def format_hours(hours: float) -> str:
     return f"{hours:.2f}".replace(".", ",")
 
 
+# Markiert eine Summe, in der geplante Stunden stecken (wie in der TUI).
+FORECAST_ARROW = "→"
+
+
+def plan_label(hours: float) -> str:
+    """Beschriftung des Tagesplans in Kachel und Tooltip, z.B. 'Plan 8,00 h'."""
+    return f"Plan {format_hours(hours)} h"
+
+
 def week_delta(total: float, target: float) -> str:
     """Abweichung der Woche vom Soll mit Vorzeichen, z.B. '+7,75 h' oder '-1,00 h'."""
     diff = total - target
@@ -78,6 +88,13 @@ class DayCell:
     hours: float = 0.0
     entries: list[WorklogEntry] = field(default_factory=list)
     holiday: str = ""
+    # Planungsmodus: Tagesplan in Stunden, 0 = nicht geplant. Nur Anzeige.
+    plan: float = 0.0
+
+    @property
+    def plan_rest(self) -> float:
+        """Offener Rest der Planung: Plan minus Gebuchtes, nie negativ."""
+        return open_rest(self.plan, self.hours) if self.plan > 0 else 0.0
 
     @property
     def is_weekend(self) -> bool:
@@ -221,9 +238,14 @@ def paint_hours_bar(painter: QPainter, rect: QRectF, hours: float, target: float
         painter.drawRect(QRectF(start - 1, rect.y() - 2, 2, rect.height() + 4))
 
 
-def week_tooltip(kw: int, total: float, target: float) -> str:
-    """Hinweistext des Wochenbands, z.B. 'KW 41: 47,75 h von 40,00 h, 7,75 h über Soll'."""
+def week_tooltip(kw: int, total: float, target: float, planned: float = 0.0) -> str:
+    """Hinweistext des Wochenbands, z.B. 'KW 41: 47,75 h von 40,00 h, 7,75 h über Soll'.
+
+    Mit Planung steht ``total`` für gebucht plus offenen Rest, ``planned`` für den Rest.
+    """
     head = f"<b>KW {kw}</b>: {format_hours(total)} h"
+    if planned > 0:
+        head += f" (davon geplant {format_hours(planned)} h)"
     if target <= 0:
         return head
     diff = total - target
@@ -255,6 +277,8 @@ def tooltip_html(cell: DayCell, target_hours: float) -> str:
         lines.append(f"{format_hours(cell.hours)} h von {format_hours(target_hours)} h")
     elif cell.hours > 0:
         lines.append(f"{format_hours(cell.hours)} h")
+    if cell.plan > 0:
+        lines.append(plan_label(cell.plan))
     if not cell.entries:
         lines.append("Keine Buchung")
         return "<br>".join(lines)
@@ -310,6 +334,8 @@ class CalendarView(QWidget):
         # (Rechteck, Eintrag). Wird bei jedem paintEvent neu aufgebaut.
         self._ticket_hits: list[tuple[QRectF, WorklogEntry]] = []
         self._hovered_ticket: WorklogEntry | None = None
+        # Planungsmodus: Tagesplan je Datum, leer = keine Planung.
+        self._forecast: dict[date, float] = {}
         self.setMinimumHeight(360)
         self.setMouseTracking(True)
 
@@ -347,8 +373,16 @@ class CalendarView(QWidget):
                     hours=sum(e.hours for e in entries),
                     entries=entries,
                     holiday=holidays.get_holiday_name(day),
+                    plan=self._forecast.get(day, 0.0) if day.month == month else 0.0,
                 )
             )
+        self.update()
+
+    def set_forecast(self, forecast: dict[date, float]) -> None:
+        """Setzt den Tagesplan des Planungsmodus (leer = keine Planung)."""
+        self._forecast = dict(forecast)
+        for cell in self._cells:
+            cell.plan = self._forecast.get(cell.day, 0.0) if cell.in_month else 0.0
         self.update()
 
     def apply_mode(self, mode: Mode) -> None:
@@ -390,6 +424,11 @@ class CalendarView(QWidget):
             summaries.append((kw, sum(cell.hours for cell in week)))
         return summaries
 
+    def week_plan_rests(self) -> list[float]:
+        """Je Rasterzeile der offene Rest der Planung - zaehlt zu den gebuchten Stunden dazu."""
+        rows = len(self._cells) // 7
+        return [round(sum(cell.plan_rest for cell in self._cells[row * 7 : row * 7 + 7]), 2) for row in range(rows)]
+
     def week_targets(self) -> list[float]:
         """Je Rasterzeile das Soll: Arbeitstage dieses Monats in der Woche mal Tagessoll.
 
@@ -425,9 +464,9 @@ class CalendarView(QWidget):
         for index, cell in enumerate(self._cells):
             self._paint_cell(painter, self.day_rect(index), cell, today)
 
-        weeks = zip(self.week_summaries(), self.week_targets(), strict=True)
-        for row, ((kw, total), target) in enumerate(weeks):
-            self._paint_week_band(painter, self.band_rect(row), kw, total, target)
+        weeks = zip(self.week_summaries(), self.week_targets(), self.week_plan_rests(), strict=True)
+        for row, ((kw, total), target, rest) in enumerate(weeks):
+            self._paint_week_band(painter, self.band_rect(row), kw, total + rest, target, projected=rest > 0)
         painter.end()
 
     def _geometry(self) -> tuple[QRectF, float, float, int]:
@@ -468,8 +507,13 @@ class CalendarView(QWidget):
             rect = QRectF(x + column * cell_w, y, cell_w - 4, self.HEADER_HEIGHT)
             painter.drawText(rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), f" {name}")
 
-    def _paint_week_band(self, painter: QPainter, rect: QRectF, kw: int, total: float, target: float) -> None:
-        """Zeichnet das Wochenband: KW links, Verlauf Ist gegen Soll, rechts Summe und Differenz."""
+    def _paint_week_band(
+        self, painter: QPainter, rect: QRectF, kw: int, total: float, target: float, projected: bool = False
+    ) -> None:
+        """Zeichnet das Wochenband: KW links, Verlauf Ist gegen Soll, rechts Summe und Differenz.
+
+        Mit Planung ist ``total`` gebucht plus offener Rest, der Pfeil davor zeigt das an.
+        """
         p = palette_for(self._mode)
         radius = rect.height() / 2
         painter.setPen(Qt.PenStyle.NoPen)
@@ -486,7 +530,7 @@ class CalendarView(QWidget):
 
         big = scaled_font(self.font(), 3, bold=True)
         hint = scaled_font(self.font(), -1)
-        total_text = f"{format_hours(total)} h"
+        total_text = f"{FORECAST_ARROW}{format_hours(total)} h" if projected else f"{format_hours(total)} h"
         hint_text = f"von {format_hours(target)} h   {week_delta(total, target)}" if target > 0 else ""
         hint_w = QFontMetricsF(hint).horizontalAdvance(hint_text)
         text_w = QFontMetricsF(big).horizontalAdvance(total_text) + 14 + hint_w
@@ -537,6 +581,9 @@ class CalendarView(QWidget):
             border = QPen(QColor(p.accent), 2)
         elif state is DayState.TODAY:
             border = QPen(QColor(p.accent_hover), 2)
+        elif cell.plan > 0:
+            # Geplanter Tag: gestrichelt in der Akzentfarbe, wie in der TUI.
+            border = QPen(QColor(p.accent), 1.5, Qt.PenStyle.DashLine)
         elif state is DayState.MISSING:
             # Vergangener Arbeitstag ohne Buchung - der Grund fuer diese Ansicht.
             border = QPen(QColor(p.red), 1)
@@ -594,6 +641,15 @@ class CalendarView(QWidget):
             painter.setPen(QColor(p.purple))
             name = metrics.elidedText(cell.holiday, Qt.TextElideMode.ElideRight, area.width())
             painter.drawText(QPointF(area.x(), area.y() + metrics.ascent()), name)
+            area.setTop(min(area.bottom(), area.top() + metrics.height() + 4))
+
+        if cell.plan > 0:
+            font = scaled_font(self.font(), -1, bold=True)
+            font.setItalic(True)
+            metrics = QFontMetricsF(font)
+            painter.setFont(font)
+            painter.setPen(QColor(p.accent))
+            painter.drawText(QPointF(area.x(), area.y() + metrics.ascent()), plan_label(cell.plan))
             area.setTop(min(area.bottom(), area.top() + metrics.height() + 4))
 
         self._paint_rows(painter, area, cell, p)
@@ -739,7 +795,8 @@ class CalendarView(QWidget):
             row = self._band_at(event.pos().x(), event.pos().y())
             if row is not None:
                 kw, total = self.week_summaries()[row]
-                text = week_tooltip(kw, total, self.week_targets()[row])
+                rest = self.week_plan_rests()[row]
+                text = week_tooltip(kw, total + rest, self.week_targets()[row], rest)
             if text:
                 QToolTip.showText(event.globalPos(), text, self)
             else:

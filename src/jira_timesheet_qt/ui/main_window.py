@@ -15,6 +15,7 @@ import webbrowser
 from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 import qtawesome as qta
 from PySide6.QtCore import (
@@ -68,7 +69,7 @@ from PySide6.QtWidgets import (
 )
 
 from jira_timesheet_qt import __app_name__, __version__
-from jira_timesheet_qt.i18n import t
+from jira_timesheet_qt.i18n import format_number, t
 from jira_timesheet_qt.models.settings import ACCESS_FIELDS, Settings, normalize_color
 from jira_timesheet_qt.models.timesheet import Timesheet, WorklogEntry
 from jira_timesheet_qt.services.anonymizer import (
@@ -79,6 +80,7 @@ from jira_timesheet_qt.services.anonymizer import (
     anonymize_timesheet,
     log_censor_map,
 )
+from jira_timesheet_qt.services.forecast import ForecastPlan, build_forecast, open_rest, rest_in_month
 from jira_timesheet_qt.services.holiday_service import HolidayService
 from jira_timesheet_qt.services.manual_entry_service import ManualEntryService
 from jira_timesheet_qt.services.new_tickets import WINDOWS
@@ -96,6 +98,7 @@ from jira_timesheet_qt.ui.calendar_view import CalendarView, DayCell
 from jira_timesheet_qt.ui.cell_delegate import CellDelegate
 from jira_timesheet_qt.ui.detail_dialog import TicketDetailDialog
 from jira_timesheet_qt.ui.export_service import ExportService
+from jira_timesheet_qt.ui.forecast_dialog import ForecastDialog
 from jira_timesheet_qt.ui.hero_background import HeroBackground
 from jira_timesheet_qt.ui.icons import app_icon, load_icon
 from jira_timesheet_qt.ui.jira_worker import TicketPreviewWorker, WorklogWorker
@@ -107,7 +110,7 @@ from jira_timesheet_qt.ui.new_tickets_worker import NewTicketsWorker
 from jira_timesheet_qt.ui.performance_view import PerformanceView
 from jira_timesheet_qt.ui.performance_worker import PerformanceWorker
 from jira_timesheet_qt.ui.settings_dialog import SettingsDialog
-from jira_timesheet_qt.ui.summary_bar import SummaryBar, SummarySegment
+from jira_timesheet_qt.ui.summary_bar import SummaryBar, SummarySegment, forecast_segments
 from jira_timesheet_qt.ui.theme import (
     SCALES,
     Mode,
@@ -287,6 +290,12 @@ class MainWindow(QMainWindow):
         # ist. Monat und (separat geladenes) Jahr getrennt gehalten.
         self._real_ts: Timesheet | None = None
         self._year_ts: Timesheet | None = None
+        # Planungsmodus: aktive Planung (None = aus) und die zuletzt benutzte,
+        # damit der Dialog nach dem Ausschalten mit denselben Werten aufgeht.
+        # Gespeichert wird nichts - die Planung lebt nur in dieser Sitzung.
+        self._forecast_plan: ForecastPlan | None = None
+        self._forecast_last: ForecastPlan | None = None
+        self._forecast: dict[date, float] = {}
         # Screenshot-Modus: ersetzt Tickets, Texte, Autoren und Zugangsdaten in
         # allen Ansichten durch Dummy-Werte. Echte Daten bleiben im Cache.
         self._anonymize = False
@@ -794,6 +803,8 @@ class MainWindow(QMainWindow):
                     is_checked=lambda: self._log.isVisible()))
         add(Command("view.anonymize", run=self._toggle_anonymize,
                     is_checked=lambda: self._anonymize))
+        add(Command("view.forecast", run=self.toggle_forecast,
+                    is_checked=lambda: self._forecast_plan is not None))
         add(Command("view.theme", run=self._toggle_theme))
         add(Command("export.file", run=self.export_file))
         add(Command("export.print", run=self.print_preview))
@@ -1131,7 +1142,7 @@ class MainWindow(QMainWindow):
             self._year, self._month, timesheet, self._settings.federal_state, self._settings.hours_per_day
         )
         self._update_year_view(timesheet)
-        self._refresh_summary_bar()
+        self._apply_forecast()
         self._current_entry = None
 
         has_rows = self._model.rowCount() > 0
@@ -1255,7 +1266,13 @@ class MainWindow(QMainWindow):
         target_workdays = HolidayService(self._settings.federal_state).count_workdays(
             self._timesheet.date_from, self._timesheet.date_to
         )
-        self._summary.show_list(self._timesheet, self._settings, target_workdays)
+        extra = None
+        if self._forecast_plan is not None:
+            first, last = self._timesheet.date_from, self._timesheet.date_to
+            rest = self._rest_between(first, last)
+            # Kompakt: die Liste traegt schon acht Abschnitte.
+            extra = forecast_segments(self._timesheet.total_hours + rest, self._settings.hourly_rate, compact=True)
+        self._summary.show_list(self._timesheet, self._settings, target_workdays, extra)
 
     def _summary_calendar(self) -> None:
         """Monat: gebuchte Arbeitstage und Ist/Soll des Monats.
@@ -1268,8 +1285,12 @@ class MainWindow(QMainWindow):
         booked = [cell for cell in workdays if cell.hours > 0]
         total_hours = sum(cell.hours for cell in cells if cell.in_month)
         target_hours = len(workdays) * self._settings.hours_per_day
+        extra = None
+        if self._forecast_plan is not None:
+            rest = rest_in_month(self._forecast, self._booked_by_day(), self._year, self._month)
+            extra = forecast_segments(total_hours + rest, self._settings.hourly_rate)
         self._summary.show_calendar(
-            len(booked), len(workdays), total_hours, target_hours, len(self._calendar.missing_workdays())
+            len(booked), len(workdays), total_hours, target_hours, len(self._calendar.missing_workdays()), extra
         )
 
     def _summary_year(self) -> None:
@@ -1283,7 +1304,121 @@ class MainWindow(QMainWindow):
             manual=manual,
             hourly_rate=self._settings.hourly_rate,
             vat_rate=self._settings.vat_rate,
+            extra=(
+                forecast_segments(
+                    summary.actual + self._year_view.total_plan, self._settings.hourly_rate, compact=True
+                )
+                if self._forecast_plan is not None
+                else None
+            ),
         )
+
+    # --- Planungsmodus ---------------------------------------------------
+
+    def toggle_forecast(self) -> None:
+        """Schaltet den Planungsmodus um: aktiv heisst ausschalten, sonst Dialog.
+
+        Beim Ausschalten bleibt die Planung als Vorgabe fuer den naechsten Dialog
+        erhalten. Gespeichert wird nichts.
+        """
+        if self._forecast_plan is not None:
+            self._forecast_last = self._forecast_plan
+            self._forecast_plan = None
+            self._apply_forecast()
+            self._log.write("Forecast entfernt.")
+            self._commands.refresh("view.forecast")
+            return
+        dialog = ForecastDialog(parent=self, **self._forecast_defaults())
+        if dialog.exec() == ForecastDialog.DialogCode.Accepted:
+            plan = dialog.result_plan()
+            if plan is not None:
+                self.set_forecast_plan(plan)
+        # Abbrechen: die QAction hat ihren Haken beim Klick schon umgestellt.
+        self._commands.refresh("view.forecast")
+
+    def _forecast_defaults(self) -> dict[str, Any]:
+        """Vorgaben des Dialogs: die letzte Planung, sonst heute bis Monatsende."""
+        last = self._forecast_last
+        if last is not None:
+            return {
+                "start": max(date.today(), last.start),
+                "end": last.end,
+                "hours_per_day": last.hours_per_day,
+                "last_day_hours": last.last_day_hours,
+            }
+        first = date(self._year, self._month, 1)
+        month_end = date(self._year, self._month, calendar.monthrange(self._year, self._month)[1])
+        start = max(date.today(), first)
+        return {
+            "start": start,
+            "end": max(start, month_end),
+            "hours_per_day": self._settings.hours_per_day,
+            "last_day_hours": None,
+        }
+
+    def set_forecast_plan(self, plan: ForecastPlan) -> None:
+        """Uebernimmt eine Planung und zeigt sie in allen Ansichten.
+
+        Liegt kein Arbeitstag ab heute im Zeitraum, bleibt der Modus aus und
+        eine Meldung sagt warum - sonst haette der Klick keine sichtbare Wirkung.
+        """
+        holidays = HolidayService(self._settings.federal_state)
+        if not build_forecast(plan, holidays.is_workday, date.today()):
+            self._forecast_last = plan
+            self._log.write("Forecast: kein Arbeitstag ab heute im gewählten Zeitraum.", Level.WARNING)
+            self.show_toast("Kein Arbeitstag ab heute im gewählten Zeitraum.")
+            return
+        self._forecast_plan = plan
+        self._apply_forecast()
+        rest = round(sum(open_rest(h, self._booked_by_day().get(d, 0.0)) for d, h in self._forecast.items()), 2)
+        self._log.write(
+            f"Forecast {plan.start:%d.%m.%Y} bis {plan.end:%d.%m.%Y}: {len(self._forecast)} Arbeitstage, "
+            f"noch {format_number(rest)} h offen"
+        )
+        self._commands.refresh("view.forecast")
+
+    def _booked_by_day(self) -> dict[date, float]:
+        """Gebuchte Stunden je Tag aus dem Jahres- und dem Monats-Zettel.
+
+        Der Monats-Zettel ist der frischere und geht vor.
+        """
+        booked: dict[date, float] = {}
+        if self._year_ts is not None:
+            for entry in self._year_ts.all_entries:
+                booked[entry.date] = booked.get(entry.date, 0.0) + entry.hours
+        if self._real_ts is not None:
+            month: dict[date, float] = {}
+            for entry in self._real_ts.all_entries:
+                month[entry.date] = month.get(entry.date, 0.0) + entry.hours
+            first, last = self._real_ts.date_from, self._real_ts.date_to
+            booked = {d: h for d, h in booked.items() if not first <= d <= last}
+            booked.update(month)
+        return booked
+
+    def _rest_between(self, first: date, last: date) -> float:
+        """Offener Rest der Planung zwischen zwei Tagen (einschliesslich)."""
+        booked = self._booked_by_day()
+        return round(
+            sum(open_rest(h, booked.get(d, 0.0)) for d, h in self._forecast.items() if first <= d <= last), 2
+        )
+
+    def _apply_forecast(self) -> None:
+        """Verteilt die Planung auf Monat, Jahr, beide Listen und die Summenleiste."""
+        plan = self._forecast_plan
+        holidays = HolidayService(self._settings.federal_state)
+        self._forecast = build_forecast(plan, holidays.is_workday, date.today()) if plan else {}
+        color = QColor(palette_for(self._mode).accent)
+        self._model.set_plan_color(color)
+        self._tree_model.set_plan_color(color)
+        self._model.set_forecast(self._forecast)
+        self._tree_model.set_forecast(self._forecast)
+        self._apply_group_state()
+        self._calendar.set_forecast(self._forecast)
+        booked = self._booked_by_day()
+        self._year_view.set_plan(
+            {month: rest_in_month(self._forecast, booked, self._year, month) for month in range(1, 13)}
+        )
+        self._refresh_summary_bar()
 
     # --- Manuelle Zeiten -----------------------------------------------
 
@@ -1322,7 +1457,8 @@ class MainWindow(QMainWindow):
     def _on_table_context_menu(self, pos: QPoint) -> None:
         """Rechtsklick-Menue der flachen Liste an der Mausposition."""
         entry = self._entry_at_pos(pos)
-        day = entry.date if entry is not None else None
+        index = self._table.indexAt(pos)
+        day = self._model.day_at(self._proxy.mapToSource(index).row()) if index.isValid() else None
         self._entry_menu(entry, day).exec(self._table.viewport().mapToGlobal(pos))
 
     def _on_tree_context_menu(self, pos: QPoint) -> None:
@@ -2383,7 +2519,7 @@ class MainWindow(QMainWindow):
             self._year, hours, entries, self._settings.hours_per_day, self._settings.federal_state,
             booked_days_by_month=booked, manual_by_month=manual, top_tickets_by_month=top,
         )
-        self._refresh_summary_bar()
+        self._apply_forecast()
 
     def start_initial_load(self) -> None:
         """Laedt beim Start, sobald der Zugang vollstaendig ist.
@@ -3168,6 +3304,8 @@ class MainWindow(QMainWindow):
         self._ticket_flow.apply_mode(self._mode)
         self._busy.apply_mode(self._mode)
         self._recolor_menu_icons()
+        # Planzeilen tragen die Akzentfarbe - nach einem Themenwechsel neu setzen.
+        self._apply_forecast()
         # Das Protokoll traegt seine Farben als HTML und bleibt sonst stehen.
         self._log.apply_theme()
         self.theme_changed.emit(self._mode.value)

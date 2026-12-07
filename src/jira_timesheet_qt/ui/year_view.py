@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QWidget
 from jira_timesheet_qt.models.timesheet import WorklogEntry
 from jira_timesheet_qt.services.holiday_service import HolidayService
 from jira_timesheet_qt.ui.calendar_view import paint_hours_bar
-from jira_timesheet_qt.ui.theme import Mode, palette_for
+from jira_timesheet_qt.ui.theme import Mode, Palette, palette_for
 
 _MONTHS = (
     "Januar",
@@ -64,6 +64,8 @@ class MonthCell:
     booked_days: int = 0
     workdays: int = 0
     manual_hours: float = 0.0
+    # Planungsmodus: offener Rest der Planung in diesem Monat, 0 = keine Planung.
+    plan_hours: float = 0.0
     # Die Tickets mit den meisten Stunden im Monat (Nummer, Stunden, Eintrag),
     # fuellen die Kachel unten auf. Absteigend sortiert, hoechstens drei. Der
     # Eintrag dient dem Detail-Dialog beim Klick auf die Ticketnummer.
@@ -87,6 +89,44 @@ class YearSummary:
     actual: float    # Ist gesamt (Summe der gebuchten Stunden)
     target: float    # Soll gesamt (Arbeitstage x Stunden/Tag ueber alle Monate)
     forecast: float  # Hochrechnung: Ist der abgelaufenen + Soll der Restmonate
+
+
+def plan_bar_fractions(hours: float, plan: float, target: float) -> tuple[float, float, float]:
+    """Anteile des Monatsbalkens mit Planung: gebucht, geplant und die Lage der Soll-Marke.
+
+    Die Schiene reicht bis zum groesseren von gebucht plus Plan und Soll.
+
+    Returns:
+        (Anteil gebucht, Anteil geplant, Lage der Soll-Marke), bezogen auf die volle Breite.
+    """
+    scale = max(hours + plan, target)
+    if scale <= 0:
+        return 0.0, 0.0, 0.0
+    return hours / scale, plan / scale, target / scale
+
+
+def paint_plan_bar(
+    painter: QPainter, rect: QRectF, hours: float, plan: float, target: float, fill: QColor, p: Palette
+) -> None:
+    """Zeichnet den Monatsbalken mit dem Plan als zweitem Abschnitt hinter dem Gebuchten."""
+    booked, planned, mark = plan_bar_fractions(hours, plan, target)
+    radius = rect.height() / 2
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(p.border))
+    painter.drawRoundedRect(rect, radius, radius)
+    if booked > 0:
+        painter.setBrush(fill)
+        painter.drawRoundedRect(QRectF(rect.x(), rect.y(), rect.width() * booked, rect.height()), radius, radius)
+    if planned > 0:
+        tint = QColor(p.accent)
+        tint.setAlpha(150)
+        painter.setBrush(tint)
+        start = rect.x() + rect.width() * booked
+        painter.drawRoundedRect(QRectF(start, rect.y(), rect.width() * planned, rect.height()), radius, radius)
+    if 0 < mark < 1:
+        painter.setBrush(QColor(p.text_primary))
+        x = rect.x() + rect.width() * mark
+        painter.drawRect(QRectF(x - 1, rect.y() - 2, 2, rect.height() + 4))
 
 
 def compute_year_summary(cells: list[MonthCell], elapsed_through_month: int) -> YearSummary:
@@ -132,6 +172,8 @@ class YearView(QWidget):
         self._year = date.today().year
         self._cells: list[MonthCell] = [MonthCell(m) for m in range(1, 13)]
         self._summary = YearSummary(0.0, 0.0, 0.0)
+        # Planungsmodus: offener Rest je Monat, leer = keine Planung.
+        self._plan: dict[int, float] = {}
         # Trefferflaechen der Top-Ticketnummern (fuer Hover/Klick), neu je paintEvent.
         self._ticket_hits: list[tuple[QRectF, WorklogEntry]] = []
         self._hovered_ticket: WorklogEntry | None = None
@@ -172,6 +214,7 @@ class YearView(QWidget):
                     workdays=workdays,
                     manual_hours=manual.get(month, 0.0),
                     top_tickets=top_tickets.get(month, []),
+                    plan_hours=self._plan.get(month, 0.0),
                 )
             )
         self._summary = compute_year_summary(self._cells, self._elapsed_month())
@@ -185,6 +228,18 @@ class YearView(QWidget):
         if self._year > today.year:
             return 0
         return today.month
+
+    def set_plan(self, plan_by_month: dict[int, float]) -> None:
+        """Setzt den offenen Rest der Planung je Monat (leer = keine Planung)."""
+        self._plan = {month: hours for month, hours in plan_by_month.items() if hours > 0}
+        for cell in self._cells:
+            cell.plan_hours = self._plan.get(cell.month, 0.0)
+        self.update()
+
+    @property
+    def total_plan(self) -> float:
+        """Offener Rest der Planung ueber das ganze Jahr."""
+        return round(sum(self._plan.values()), 2)
 
     @property
     def summary(self) -> YearSummary:
@@ -258,13 +313,28 @@ class YearView(QWidget):
         )
 
         # Stundensumme
-        painter.setFont(scaled_font(self.font(), 6, bold=True))
+        hours_font = scaled_font(self.font(), 6, bold=True)
+        hours_text = f"{cell.hours:.2f} h".replace(".", ",")
+        painter.setFont(hours_font)
         painter.setPen(QColor(p.text_primary if cell.has_data else p.text_tertiary))
         painter.drawText(
             rect.adjusted(14, 32, -14, 0),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
-            f"{cell.hours:.2f} h".replace(".", ","),
+            hours_text,
         )
+        if cell.plan_hours > 0:
+            # Der Plan steht neben dem Gebuchten, kleiner und in der Akzentfarbe.
+            plan_font = scaled_font(self.font(), 1, bold=True)
+            plan_font.setItalic(True)
+            offset = QFontMetricsF(hours_font).horizontalAdvance(hours_text) + 8
+            painter.setFont(plan_font)
+            painter.setPen(QColor(p.accent))
+            hours_height = QFontMetricsF(hours_font).height()
+            painter.drawText(
+                QRectF(rect.x() + 14 + offset, rect.y() + 32, rect.width(), hours_height),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom),
+                plan_text(cell.plan_hours),
+            )
 
         # Kernwerte (Soll, gebuchte Tage, manueller Anteil) etwas groesser oben,
         # dann fuellen die Top-Tickets die restliche Kachelhoehe bis zum Balken -
@@ -342,7 +412,11 @@ class YearView(QWidget):
         # Derselbe Balken wie in der Monatsansicht: Ueberstunden und Soll-Marke inklusive.
         bar_area = QRectF(rect.x() + 14, rect.bottom() - 20, rect.width() - 28, 6)
         reached = cell.target > 0 and cell.hours + 1e-6 >= cell.target
-        paint_hours_bar(painter, bar_area, cell.hours, cell.target, QColor(p.green if reached else p.orange), p)
+        fill = QColor(p.green if reached else p.orange)
+        if cell.plan_hours > 0:
+            paint_plan_bar(painter, bar_area, cell.hours, cell.plan_hours, cell.target, fill, p)
+        else:
+            paint_hours_bar(painter, bar_area, cell.hours, cell.target, fill, p)
 
     # --- Auswahl --------------------------------------------------------
 
@@ -380,6 +454,11 @@ class YearView(QWidget):
             if rect.contains(point):
                 return entry
         return None
+
+
+def plan_text(hours: float) -> str:
+    """Planangabe neben der Stundensumme einer Monatskachel, z.B. '+ 64,50 h'."""
+    return f"+ {hours:.2f} h".replace(".", ",")
 
 
 def _format_ticket_hours(hours: float) -> str:

@@ -22,10 +22,11 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 
 from jira_timesheet_qt.models.export_column import DESCRIPTION_KEY, ExportColumn, default_columns
 from jira_timesheet_qt.models.timesheet import Timesheet, WorklogEntry
+from jira_timesheet_qt.services.forecast import open_rest
 from jira_timesheet_qt.services.hours_parser import parse_hours
 from jira_timesheet_qt.ui.grid_columns import (
     HOUR_KEYS,
@@ -33,6 +34,8 @@ from jira_timesheet_qt.ui.grid_columns import (
     build_columns,
     display_value,
     is_day_total_cell,
+    plan_display,
+    plan_sort,
     sort_value,
 )
 
@@ -97,6 +100,13 @@ class TimesheetModel(QAbstractTableModel):
         self._day_over: QColor | None = None
         self._day_under: QColor | None = None
         self._day_target = 0.0
+        # Planungsmodus: Tagesplan je Datum und die Plantage im geladenen
+        # Zeitraum. Planzeilen stehen hinter den Eintraegen und haben keinen
+        # Eintrag - Details, Bearbeiten und Export sehen sie nicht.
+        self._forecast: dict[date, float] = {}
+        self._plan_days: list[date] = []
+        self._period: tuple[date, date] | None = None
+        self._plan_color: QColor | None = None
 
     # --- Konfiguration -------------------------------------------------
 
@@ -150,7 +160,38 @@ class TimesheetModel(QAbstractTableModel):
         self._day_totals = {}
         for entry in self._entries:
             self._day_totals[entry.date] = self._day_totals.get(entry.date, 0.0) + entry.hours
+        self._period = (timesheet.date_from, timesheet.date_to) if timesheet is not None else None
+        self._update_plan_days()
         self.endResetModel()
+
+    def set_forecast(self, forecast: dict[date, float]) -> None:
+        """Setzt den Tagesplan des Planungsmodus (leer = keine Planung)."""
+        self.beginResetModel()
+        self._forecast = dict(forecast)
+        self._update_plan_days()
+        self.endResetModel()
+
+    def set_plan_color(self, color: QColor | None) -> None:
+        """Farbe der Planzeilen (None = normale Textfarbe)."""
+        self._plan_color = color
+
+    def _update_plan_days(self) -> None:
+        """Plantage im geladenen Zeitraum - Planung ausserhalb bleibt draussen."""
+        if self._period is None:
+            self._plan_days = []
+            return
+        first, last = self._period
+        self._plan_days = sorted(d for d in self._forecast if first <= d <= last)
+
+    def plan_day_at(self, row: int) -> date | None:
+        """Der Tag einer Planzeile, oder None fuer Eintragszeilen."""
+        plan_row = row - len(self._entries)
+        return self._plan_days[plan_row] if 0 <= plan_row < len(self._plan_days) else None
+
+    def day_at(self, row: int) -> date | None:
+        """Der Tag einer Zeile - vom Eintrag oder von der Planzeile."""
+        entry = self.entry_at(row)
+        return entry.date if entry is not None else self.plan_day_at(row)
 
     def entry_at(self, row: int) -> WorklogEntry | None:
         """Liefert den Eintrag einer Zeile, oder None ausserhalb des Bereichs."""
@@ -161,7 +202,7 @@ class TimesheetModel(QAbstractTableModel):
     def rowCount(self, parent: AnyIndex | None = None) -> int:  # noqa: N802
         if parent is not None and parent.isValid():
             return 0
-        return len(self._entries)
+        return len(self._entries) + len(self._plan_days)
 
     def columnCount(self, parent: AnyIndex | None = None) -> int:  # noqa: N802
         if parent is not None and parent.isValid():
@@ -185,9 +226,12 @@ class TimesheetModel(QAbstractTableModel):
     def data(self, index: AnyIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if not index.isValid():
             return None
-        entry = self.entry_at(index.row())
-        if entry is None or not 0 <= index.column() < len(self._columns):
+        if not 0 <= index.column() < len(self._columns):
             return None
+        entry = self.entry_at(index.row())
+        if entry is None:
+            plan_day = self.plan_day_at(index.row())
+            return self._plan_data(plan_day, self._columns[index.column()], role) if plan_day else None
         column = self._columns[index.column()]
         day_total = self._day_totals.get(entry.date, 0.0)
 
@@ -239,6 +283,25 @@ class TimesheetModel(QAbstractTableModel):
         return True
 
     # --- Zellinhalte ----------------------------------------------------
+
+    def _plan_data(self, day: date, column: GridColumn, role: int) -> Any:
+        """Zellinhalt einer Planzeile: Tagesplan und gebucht plus offener Rest."""
+        planned = self._forecast.get(day, 0.0)
+        booked = self._day_totals.get(day, 0.0)
+        projected = booked + open_rest(planned, booked)
+        if role == Qt.ItemDataRole.DisplayRole:
+            return plan_display(column.key, day, planned, projected, with_date=True)
+        if role == SORT_ROLE:
+            return plan_sort(column.key, day, planned, projected)
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return self._alignment(column)
+        if role == Qt.ItemDataRole.FontRole:
+            font = QFont()
+            font.setItalic(True)
+            return font
+        if role == Qt.ItemDataRole.ForegroundRole and self._plan_color is not None:
+            return self._plan_color
+        return None
 
     @staticmethod
     def _alignment(column: GridColumn) -> int:

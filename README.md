@@ -145,8 +145,10 @@ The application follows the light or dark theme and a configurable accent colour
 - **Month view** - Monthly grid with one line per ticket (description and hours), a
   target/actual bar per day and per week, and past workdays without bookings marked. Ticket
   links open the detail dialog, hovering a tile lists all of its entries
-- **Year view** - Twelve month tiles with progress bar, forecast, revenue totals and the top
-  tickets per month; every ticket is a link to its detail dialog
+- **Year view** - Twelve month tiles with progress bar, year projection, revenue totals and the
+  top tickets per month; every ticket is a link to its detail dialog
+- **Planning mode** - Forecast for the coming workdays in timesheet, month and year view
+  (`Ctrl+Shift+F`), skipping weekends and holidays, only displayed and never saved
 - **Export to four formats** - pick the format in the save dialog: Excel
   (formatted timesheet with logo and signature line), PDF (Adobe-signable,
   Unicode font), JSON (complete data set for further processing) and
@@ -157,7 +159,7 @@ The application follows the light or dark theme and a configurable accent colour
   certificate and the proxy URL live there too
 - **Print preview** - Preview and print the timesheet straight from the app (`Ctrl+P`)
 - **Public holidays** - German public holidays per federal state, gap detection
-- **Target/actual &amp; forecast** - Working-time comparison with difference; yearly forecast
+- **Target/actual &amp; projection** - Working-time comparison with difference; year projection
   with vacation days and a net/gross revenue projection (configurable hourly rate and VAT)
 - **Ticket details** - A modal dialog shows status, type, assignee, components and a link to
   the ticket
@@ -407,6 +409,22 @@ person would be a performance metric. Worklog timestamps are not even requested 
 tickets, so no Pile of Shame appears there either. The yardstick is simple: whatever the Jira
 board shows anyway, this view may show too.
 
+### Planning mode (forecast)
+
+*View → Forecast* (also on the toolbar, `Ctrl+Shift+F`) opens a dialog with start, end and
+hours per day, optionally with a different value for the last day. Weekends and holidays are
+skipped, days before today get no plan. All three timesheet views then show the plan:
+
+- **Timesheet:** a "Plan" row with the daily plan for each planned day, next to it booked plus
+  planned. Search, details and export ignore it.
+- **Month:** the daily plan in a dashed frame, the week band with booked plus planned.
+- **Year:** the plan next to the month tile's hours and as a second section in its bar.
+
+Totals only count the open remainder: if you already booked 0.75 h on Monday, the tile shows
+the daily plan of 8 h and 7.25 h are counted. The summary bar shows the forecast hours and,
+with an hourly rate set, the net amount. Clicking *Forecast* again hides the plan, and the
+dialog reopens with the same values. Nothing is saved, neither in Jira nor in the cache.
+
 ### Anonymizing for screenshots
 
 *View → Anonymize data* (also on the toolbar) replaces tickets, descriptions, authors and the
@@ -430,6 +448,7 @@ The software is provided without warranty of any kind ("as is"), as set out in t
 | `Ctrl+N` | Record manual time |
 | `Ctrl+D` | Show ticket details |
 | `Ctrl+Shift+A` | Ticket analysis (interactive report as an HTML file) |
+| `Ctrl+Shift+F` | Planning mode: plan or hide the forecast |
 | `Ctrl+T` / `Ctrl+Shift+T` | Next / previous theme (when themes are switched on) |
 | `Ctrl+E` | Export (format chosen in the save dialog) |
 | `Ctrl+P` | Print preview |
@@ -457,7 +476,7 @@ Settings are stored in `~/.jira-timesheet-qt/settings.json`:
 | Federal state | For the public-holiday calculation | SN |
 | Target hours/day | Working hours per day | 8.0 |
 | Max. yearly hours | Upper limit for the progress bar | 1720 |
-| Vacation days | For the yearly forecast | 30 |
+| Vacation days | For the year projection | 30 |
 | Hourly rate | Net, for the revenue projection | 0 (off) |
 | VAT rate | Percent, for the gross calculation | 19 |
 | Target hours in export | Shows the target row in Excel/PDF | false |

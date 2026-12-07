@@ -194,6 +194,50 @@ def group_display(key: str, day: date, entry_count: int, day_total: float) -> st
     return ""
 
 
+# Beschriftung der Planzeile und Pfeil vor der Tagessumme (wie in der TUI).
+PLAN_LABEL = "Plan"
+PLAN_ARROW = "→"
+
+
+def plan_display(key: str, day: date, planned: float, projected: float, with_date: bool) -> str:
+    """Formatiert die Zelle einer Planzeile (Planungsmodus).
+
+    Args:
+        key: Spaltenschluessel.
+        day: Der geplante Tag.
+        planned: Tagesplan in Stunden.
+        projected: Gebucht plus offener Rest - steht in der Tagessumme.
+        with_date: Datum, Tag und KW zeigen. Im Baum stehen sie schon in der Gruppenzeile.
+
+    Returns:
+        Der anzuzeigende Text.
+    """
+    if key in ("week", "weekday", "date"):
+        return group_display(key, day, 0, 0.0) if with_date else ""
+    if key == DESCRIPTION_KEY:
+        return PLAN_LABEL
+    if key == "hours":
+        return _fmt_hours(planned)
+    if key == "day_hours":
+        return f"{PLAN_ARROW}{_fmt_hours(projected)}"
+    return ""
+
+
+def plan_sort(key: str, day: date, planned: float, projected: float) -> object:
+    """Rohwert einer Planzeile zum Sortieren - dieselben Typen wie bei Eintraegen."""
+    if key == "week":
+        return day.isocalendar().week
+    if key == "weekday":
+        return day.weekday()
+    if key == "date":
+        return day
+    if key == "hours":
+        return planned
+    if key == "day_hours":
+        return projected
+    return plan_display(key, day, planned, projected, True).lower()
+
+
 def group_sort(key: str, day: date, day_total: float) -> object:
     """Rohwert einer Gruppenzeile zum Sortieren."""
     if key == "week":

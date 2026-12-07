@@ -151,6 +151,8 @@ Die Anwendung folgt dem hellen oder dunklen Erscheinungsbild und einer einstellb
   Die Ticket-Links öffnen den Detail-Dialog, der Hinweis auf einer Kachel zeigt alle Einträge
 - **Jahresansicht** - Zwölf Monatskacheln mit Fortschrittsbalken, Prognose, Umsatz-Summen und
   den Top-Tickets je Monat; jedes Ticket ist ein Link zum Detail-Dialog
+- **Planungsmodus** - Forecast für die nächsten Arbeitstage in Stundenzettel, Monat und Jahr
+  (`Strg+Umschalt+F`), ohne Wochenenden und Feiertage, nur angezeigt und nie gespeichert
 - **Export in vier Formate** - das Format wählst Du im Speichern-Dialog:
   Excel (formatierter Stundenzettel mit Logo und Unterschriftszeile), PDF
   (Adobe-signierbar, Unicode-Schrift), JSON (vollständiger Datensatz zum
@@ -421,6 +423,26 @@ Bewusst weggelassen: **die Auswertung**. Die Diagramme zeigen Durchsatz je Monat
 Tickets gar nicht erst abgefragt, weshalb dort kein Pile of Shame entsteht. Der Maßstab ist
 einfach: Was das Kanban-Board in Jira ohnehin zeigt, darf diese Ansicht auch zeigen.
 
+### Planungsmodus (Forecast)
+
+*Ansicht -> Forecast* (auch in der Toolbar, `Strg+Umschalt+F`) öffnet einen Dialog mit Start,
+Ende und Stunden je Tag, optional mit einem abweichenden Wert für den letzten Tag. Wochenenden
+und Feiertage fallen heraus, Tage vor heute bekommen keinen Plan. Danach zeigen alle drei
+Ansichten des Stundenzettels die Planung:
+
+- **Stundenzettel:** je geplantem Tag eine Zeile "Plan" mit dem Tagesplan, daneben gebucht
+  plus geplant. Die Suche, die Details und der Export sehen sie nicht.
+- **Monat:** der Tagesplan in einem gestrichelten Rahmen, das Wochenband mit gebucht plus
+  geplant.
+- **Jahr:** der Plan neben der Stundenzahl der Monatskachel und als zweiter Abschnitt im
+  Balken.
+
+In Summen zählt nur der offene Rest: Wer am Montag schon 0,75 h gebucht hat, sieht dort den
+Tagesplan von 8 h, gerechnet werden 7,25 h. Die Summenleiste zeigt die Forecast-Stunden und,
+mit hinterlegtem Stundensatz, den Betrag netto. Ein zweiter Klick auf *Forecast* blendet die
+Planung wieder aus, der Dialog öffnet beim nächsten Mal mit denselben Werten. Gespeichert wird
+nichts, weder in Jira noch im Cache.
+
 ### Anonymisieren für Screenshots
 
 *Ansicht -> Daten anonymisieren* (auch in der Toolbar) ersetzt Tickets, Beschreibungen, Autoren
@@ -445,6 +467,7 @@ Die Software wird ohne jede Gewährleistung bereitgestellt ("as is"), wie in der
 | `Strg+N` | Manuelle Zeit erfassen |
 | `Strg+D` | Ticket-Details anzeigen |
 | `Strg+Umschalt+A` | Ticket-Analyse (interaktiver Bericht als HTML-Datei) |
+| `Strg+Umschalt+F` | Planungsmodus: Forecast planen bzw. ausblenden |
 | `Strg+T` / `Strg+Umschalt+T` | Nächstes / voriges Theme (wenn die Themes eingeschaltet sind) |
 | `Strg+E` | Export (Format im Speichern-Dialog) |
 | `Strg+P` | Druckvorschau |

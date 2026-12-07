@@ -30,6 +30,7 @@ from PySide6.QtGui import QColor, QFont
 
 from jira_timesheet_qt.models.export_column import ExportColumn, default_columns
 from jira_timesheet_qt.models.timesheet import Timesheet, WorklogEntry
+from jira_timesheet_qt.services.forecast import open_rest
 from jira_timesheet_qt.ui.grid_columns import (
     HOUR_KEYS,
     GridColumn,
@@ -38,6 +39,8 @@ from jira_timesheet_qt.ui.grid_columns import (
     group_display,
     group_sort,
     is_day_total_cell,
+    plan_display,
+    plan_sort,
     sort_value,
 )
 from jira_timesheet_qt.ui.timesheet_model import ENTRY_ROLE, SORT_ROLE, apply_manual_edit
@@ -93,6 +96,11 @@ class TimesheetTreeModel(QAbstractItemModel):
         self._day_over: QColor | None = None
         self._day_under: QColor | None = None
         self._day_target = 0.0
+        # Planungsmodus: Tagesplan je Datum, leer = keine Planung. Planzeilen
+        # haben keinen Eintrag - Details, Bearbeiten und Export sehen sie nicht.
+        self._timesheet: Timesheet | None = None
+        self._forecast: dict[date, float] = {}
+        self._plan_color: QColor | None = None
 
     # --- Konfiguration -------------------------------------------------
 
@@ -139,19 +147,41 @@ class TimesheetTreeModel(QAbstractItemModel):
 
     def set_timesheet(self, timesheet: Timesheet | None) -> None:
         """Baut den Baum aus den Eintraegen eines Stundenzettels neu auf."""
+        self._timesheet = timesheet
+        self._rebuild()
+
+    def set_forecast(self, forecast: dict[date, float]) -> None:
+        """Setzt den Tagesplan des Planungsmodus (leer = keine Planung)."""
+        self._forecast = dict(forecast)
+        self._rebuild()
+
+    def set_plan_color(self, color: QColor | None) -> None:
+        """Farbe der Planzeilen (None = normale Textfarbe)."""
+        self._plan_color = color
+
+    def _rebuild(self) -> None:
+        """Baut Gruppen, Eintraege und Planzeilen neu auf.
+
+        Ein geplanter Tag bekommt unter seinen Eintraegen eine Planzeile. Ein
+        Plantag ohne Buchung wird eine eigene Gruppe mit nur der Planzeile.
+        """
         self.beginResetModel()
         root = _Node("root", 0, None)
+        timesheet = self._timesheet
         if timesheet is not None:
             by_day: dict[date, list[WorklogEntry]] = {}
             for entry in timesheet.all_entries:
                 by_day.setdefault(entry.date, []).append(entry)
-            for group_row, day in enumerate(sorted(by_day)):
+            plan_days = {d for d in self._forecast if timesheet.date_from <= d <= timesheet.date_to}
+            for group_row, day in enumerate(sorted(set(by_day) | plan_days)):
                 group_node = _Node("group", group_row, root)
-                group_node.group = _Group(day, by_day[day])
-                for entry_row, entry in enumerate(by_day[day]):
+                group_node.group = _Group(day, by_day.get(day, []))
+                for entry_row, entry in enumerate(by_day.get(day, [])):
                     entry_node = _Node("entry", entry_row, group_node)
                     entry_node.entry = entry
                     group_node.children.append(entry_node)
+                if day in plan_days:
+                    group_node.children.append(_Node("plan", len(group_node.children), group_node))
                 root.children.append(group_node)
         self._root = root
         self.endResetModel()
@@ -168,6 +198,8 @@ class TimesheetTreeModel(QAbstractItemModel):
             return node.entry.date
         if node.kind == "group" and node.group is not None:
             return node.group.day
+        if node.kind == "plan" and node.parent is not None and node.parent.group is not None:
+            return node.parent.group.day
         return None
 
     # --- Qt-Schnittstelle ----------------------------------------------
@@ -230,6 +262,8 @@ class TimesheetTreeModel(QAbstractItemModel):
         if node.kind == "entry" and node.entry is not None:
             day_total = node.parent.group.total if node.parent and node.parent.group else node.entry.hours
             return self._entry_data(node.entry, column, day_total, role)
+        if node.kind == "plan" and node.parent is not None and node.parent.group is not None:
+            return self._plan_data(node.parent.group, column, role)
         return None
 
     def flags(self, index: AnyIndex) -> Qt.ItemFlag:
@@ -263,6 +297,10 @@ class TimesheetTreeModel(QAbstractItemModel):
     # --- Zellinhalte ----------------------------------------------------
 
     def _group_data(self, group: _Group, column: GridColumn, role: int) -> Any:
+        # Reiner Plantag (Planungsmodus): nur der Tag - "0 Eintraege" und eine rote
+        # 0,00 waeren hier falsch, es fehlt ja nichts. Die Planzeile steht darunter.
+        if not group.entries and column.key not in ("week", "weekday", "date"):
+            return "" if role == Qt.ItemDataRole.DisplayRole else None
         # Die Summe nur in einer der beiden Stunden-Spalten, nicht in beiden.
         total_elsewhere = column.key in HOUR_KEYS and column.key != self._group_total_key()
         if role == Qt.ItemDataRole.DisplayRole:
@@ -284,6 +322,24 @@ class TimesheetTreeModel(QAbstractItemModel):
             and is_day_total_cell(column.key, True)
         ):
             return self._day_over if group.total >= self._day_target else self._day_under
+        return None
+
+    def _plan_data(self, group: _Group, column: GridColumn, role: int) -> Any:
+        """Zellinhalt einer Planzeile: Tagesplan und gebucht plus offener Rest."""
+        planned = self._forecast.get(group.day, 0.0)
+        projected = group.total + open_rest(planned, group.total)
+        if role == Qt.ItemDataRole.DisplayRole:
+            return plan_display(column.key, group.day, planned, projected, with_date=False)
+        if role == SORT_ROLE:
+            return plan_sort(column.key, group.day, planned, projected)
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return _alignment(column)
+        if role == Qt.ItemDataRole.FontRole:
+            font = QFont()
+            font.setItalic(True)
+            return font
+        if role == Qt.ItemDataRole.ForegroundRole and self._plan_color is not None:
+            return self._plan_color
         return None
 
     def _entry_data(self, entry: WorklogEntry, column: GridColumn, day_total: float, role: int) -> Any:
