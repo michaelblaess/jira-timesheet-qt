@@ -15,7 +15,9 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QMouseEvent, QPainter, Q
 from PySide6.QtWidgets import QWidget
 
 from jira_timesheet_qt.models.timesheet import WorklogEntry
+from jira_timesheet_qt.services.booking import CategoryTotal, merge_totals
 from jira_timesheet_qt.services.holiday_service import HolidayService
+from jira_timesheet_qt.ui.booking_colors import category_qcolor, compact_hours
 from jira_timesheet_qt.ui.calendar_view import paint_hours_bar
 from jira_timesheet_qt.ui.theme import Mode, Palette, palette_for
 
@@ -70,6 +72,8 @@ class MonthCell:
     # fuellen die Kachel unten auf. Absteigend sortiert, hoechstens drei. Der
     # Eintrag dient dem Detail-Dialog beim Klick auf die Ticketnummer.
     top_tickets: list[tuple[str, float, WorklogEntry]] = field(default_factory=list)
+    # Summen der Buchungsarten (Rufbereitschaft usw.) - nicht in ``hours``.
+    booking: tuple[CategoryTotal, ...] = ()
 
     @property
     def ratio(self) -> float:
@@ -79,7 +83,7 @@ class MonthCell:
     @property
     def has_data(self) -> bool:
         """True, wenn fuer den Monat Buchungen vorliegen."""
-        return self.entries > 0
+        return self.entries > 0 or bool(self.booking)
 
 
 @dataclass
@@ -192,13 +196,19 @@ class YearView(QWidget):
         booked_days_by_month: dict[int, int] | None = None,
         manual_by_month: dict[int, float] | None = None,
         top_tickets_by_month: dict[int, list[tuple[str, float, WorklogEntry]]] | None = None,
+        booking_by_month: dict[int, tuple[CategoryTotal, ...]] | None = None,
     ) -> None:
-        """Uebernimmt die Summen eines Jahres."""
+        """Uebernimmt die Summen eines Jahres.
+
+        ``hours_by_month`` und ``booked_days_by_month`` zaehlen nur normale
+        Arbeit, die Buchungsarten kommen getrennt ueber ``booking_by_month``.
+        """
         self._year = year
         holidays = HolidayService(federal_state)
         booked = booked_days_by_month or {}
         manual = manual_by_month or {}
         top_tickets = top_tickets_by_month or {}
+        booking = booking_by_month or {}
         self._cells = []
         for month in range(1, 13):
             first = date(year, month, 1)
@@ -215,6 +225,7 @@ class YearView(QWidget):
                     manual_hours=manual.get(month, 0.0),
                     top_tickets=top_tickets.get(month, []),
                     plan_hours=self._plan.get(month, 0.0),
+                    booking=booking.get(month, ()),
                 )
             )
         self._summary = compute_year_summary(self._cells, self._elapsed_month())
@@ -240,6 +251,16 @@ class YearView(QWidget):
     def total_plan(self) -> float:
         """Offener Rest der Planung ueber das ganze Jahr."""
         return round(sum(self._plan.values()), 2)
+
+    @property
+    def booking_totals(self) -> list[CategoryTotal]:
+        """Summen der Buchungsarten ueber das ganze Jahr."""
+        return merge_totals(cell.booking for cell in self._cells)
+
+    @property
+    def total_booking_amount(self) -> float:
+        """Betrag aller Buchungsarten ueber das Jahr."""
+        return round(sum(total.amount for total in self.booking_totals), 2)
 
     @property
     def summary(self) -> YearSummary:
@@ -356,6 +377,8 @@ class YearView(QWidget):
         ]
         if cell.manual_hours > 0:
             core.append((f"davon manuell: {cell.manual_hours:.2f} h".replace(".", ","), QColor(p.orange)))
+        for total in cell.booking:
+            core.append((f"{total.category.label} {compact_hours(total.actual)}", category_qcolor(total.category)))
         for text, pen in core:
             if y + line_height > bar_top:
                 break

@@ -11,7 +11,7 @@ import os
 from datetime import date
 from pathlib import Path
 
-from jira_timesheet_qt.models.export_column import ExportColumn, default_columns
+from jira_timesheet_qt.models.export_column import ExportColumn, columns_for, default_columns
 from jira_timesheet_qt.models.export_format import MARKDOWN, suggested_name
 from jira_timesheet_qt.models.timesheet import Timesheet
 from jira_timesheet_qt.services.export_rows import entry_values, gap_values
@@ -32,6 +32,7 @@ class MarkdownExporter:
         columns: list[ExportColumn] | None = None,
         default_customer: str = "",
         mark_manual: bool = True,
+        category_labels: dict[str, str] | None = None,
     ) -> None:
         """Nimmt die Angaben entgegen, die nicht im Stundenzettel selbst stehen.
 
@@ -48,9 +49,12 @@ class MarkdownExporter:
         self._hours_per_day = hours_per_day
         self._show_ticket_links = show_ticket_links
         self._default_customer = default_customer
+        # Anzeigenamen der Buchungsarten fuer die Spalte "Art".
+        self._category_labels = dict(category_labels or {})
         self._mark_manual = mark_manual
         source = columns if columns is not None else default_columns()
-        self._columns = [c for c in source if c.enabled]
+        self._all_columns = [c for c in source if c.enabled]
+        self._columns = columns_for(self._all_columns, has_category=False)
 
     @staticmethod
     def suggested_filename(timesheet: Timesheet) -> str:
@@ -115,6 +119,7 @@ class MarkdownExporter:
         Returns:
             Der vollstaendige Text, mit abschliessendem Zeilenumbruch.
         """
+        self._columns = columns_for(self._all_columns, timesheet.has_category)
 
         zeilen = self._header(timesheet, target_hours)
         zeilen += self._table(timesheet, missing_days or [])
@@ -173,7 +178,9 @@ class MarkdownExporter:
                 continue
             tag = tage[d]
             for index, eintrag in enumerate(tag.entries):
-                werte = entry_values(self._columns, eintrag, tag, index == 0, self._default_customer)
+                werte = entry_values(
+                    self._columns, eintrag, tag, index == 0, self._default_customer, self._category_labels
+                )
                 zeilen.append(self._row(self._decorate(werte, eintrag.ticket, eintrag.manual)))
         return zeilen
 

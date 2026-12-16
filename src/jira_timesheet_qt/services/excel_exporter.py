@@ -14,9 +14,11 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 from jira_timesheet_qt.models.export_column import (
+    CATEGORY_KEY,
     DESCRIPTION_KEY,
     MIN_EXCEL_DESCRIPTION_WIDTH,
     ExportColumn,
+    columns_for,
     default_columns,
     excel_width,
 )
@@ -48,6 +50,7 @@ class ExcelExporter:
         columns: list[ExportColumn] | None = None,
         default_customer: str = "",
         mark_manual: bool = True,
+        category_labels: dict[str, str] | None = None,
         manual_color: str = "FF0000",
     ) -> None:
         self._logo_path = logo_path
@@ -55,10 +58,13 @@ class ExcelExporter:
         self._hours_per_day = hours_per_day
         self._show_ticket_links = show_ticket_links
         self._default_customer = default_customer
+        # Anzeigenamen der Buchungsarten fuer die Spalte "Art".
+        self._category_labels = dict(category_labels or {})
         self._mark_manual = mark_manual
         self._manual_color = manual_color
         source = columns if columns is not None else default_columns()
-        self._columns = [c for c in source if c.enabled]
+        self._all_columns = [c for c in source if c.enabled]
+        self._columns = columns_for(self._all_columns, has_category=False)
 
     @staticmethod
     def suggested_filename(timesheet: Timesheet) -> str:
@@ -87,6 +93,7 @@ class ExcelExporter:
         dem Speichern-Dialog). Andernfalls wird ein Name in ``output_dir`` bzw.
         auf dem Desktop erzeugt.
         """
+        self._columns = columns_for(self._all_columns, timesheet.has_category)
         if output_path:
             filepath = output_path
         else:
@@ -141,6 +148,8 @@ class ExcelExporter:
             return entry.summary
         if key == "customer":
             return entry.customer or self._default_customer
+        if key == CATEGORY_KEY:
+            return self._category_labels.get(entry.category, "")
         if key == "hours":
             return entry.hours
         if key == "day_hours":

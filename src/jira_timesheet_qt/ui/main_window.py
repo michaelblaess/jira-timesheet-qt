@@ -70,6 +70,7 @@ from PySide6.QtWidgets import (
 
 from jira_timesheet_qt import __app_name__, __version__
 from jira_timesheet_qt.i18n import format_number, t
+from jira_timesheet_qt.models.booking_category import BookingCategory
 from jira_timesheet_qt.models.settings import ACCESS_FIELDS, Settings, normalize_color
 from jira_timesheet_qt.models.timesheet import Timesheet, WorklogEntry
 from jira_timesheet_qt.services.anonymizer import (
@@ -80,7 +81,14 @@ from jira_timesheet_qt.services.anonymizer import (
     anonymize_timesheet,
     log_censor_map,
 )
-from jira_timesheet_qt.services.forecast import ForecastPlan, build_forecast, open_rest, rest_in_month
+from jira_timesheet_qt.services.booking import BookingResolver, CategoryTotal, group_by_day, summarize
+from jira_timesheet_qt.services.forecast import (
+    ForecastPlan,
+    build_booking_forecast,
+    build_forecast,
+    open_rest,
+    rest_in_month,
+)
 from jira_timesheet_qt.services.holiday_service import HolidayService
 from jira_timesheet_qt.services.manual_entry_service import ManualEntryService
 from jira_timesheet_qt.services.new_tickets import WINDOWS
@@ -110,7 +118,7 @@ from jira_timesheet_qt.ui.new_tickets_worker import NewTicketsWorker
 from jira_timesheet_qt.ui.performance_view import PerformanceView
 from jira_timesheet_qt.ui.performance_worker import PerformanceWorker
 from jira_timesheet_qt.ui.settings_dialog import SettingsDialog
-from jira_timesheet_qt.ui.summary_bar import SummaryBar, SummarySegment, forecast_segments
+from jira_timesheet_qt.ui.summary_bar import SummaryBar, SummarySegment, booking_segments, forecast_segments
 from jira_timesheet_qt.ui.theme import (
     SCALES,
     Mode,
@@ -330,6 +338,8 @@ class MainWindow(QMainWindow):
         self._year_manual: dict[int, float] = {}
         # Top-Tickets je Monat (Nummer, Stunden, Eintrag) - fuellen die Jahreskacheln.
         self._year_top: dict[int, list[tuple[str, float, WorklogEntry]]] = {}
+        # Summen der Buchungsarten je Monat (Rufbereitschaft usw.), getrennt von der Arbeit.
+        self._year_booking: dict[int, tuple[CategoryTotal, ...]] = {}
         # Fuer welches Jahr die Jahresansicht zuletzt vollstaendig geladen wurde.
         self._year_loaded_for: int | None = None
         # True, waehrend Spaltenbreiten programmatisch gesetzt werden - verhindert,
@@ -1132,9 +1142,17 @@ class MainWindow(QMainWindow):
         Die echten Daten werden festgehalten; angezeigt wird bei aktivem
         Screenshot-Modus die anonymisierte Kopie.
         """
+        # Buchungsart eintragen, solange die echten Ticketnummern da sind -
+        # der Screenshot-Modus ersetzt sie, die Art reist im Feld mit.
+        if timesheet is not None:
+            self._booking_resolver().assign(timesheet.days)
         self._real_ts = timesheet
         timesheet = self._display_ts(timesheet)
         self._timesheet = timesheet
+        categories = self._settings.booking_categories
+        self._model.set_categories(categories)
+        self._tree_model.set_categories(categories)
+        self._calendar.set_categories(categories)
         self._model.set_timesheet(timesheet)
         self._tree_model.set_timesheet(timesheet)
         self._apply_group_state()
@@ -1271,7 +1289,13 @@ class MainWindow(QMainWindow):
             first, last = self._timesheet.date_from, self._timesheet.date_to
             rest = self._rest_between(first, last)
             # Kompakt: die Liste traegt schon acht Abschnitte.
-            extra = forecast_segments(self._timesheet.total_hours + rest, self._settings.hourly_rate, compact=True)
+            split = summarize(self._timesheet.days, self._settings.booking_categories, self._settings.hourly_rate)
+            extra = forecast_segments(
+                self._timesheet.work_hours + rest,
+                self._settings.hourly_rate,
+                compact=True,
+                extra_amount=split.special_amount + self._booking_rest_amount(first, last),
+            )
         self._summary.show_list(self._timesheet, self._settings, target_workdays, extra)
 
     def _summary_calendar(self) -> None:
@@ -1285,10 +1309,17 @@ class MainWindow(QMainWindow):
         booked = [cell for cell in workdays if cell.hours > 0]
         total_hours = sum(cell.hours for cell in cells if cell.in_month)
         target_hours = len(workdays) * self._settings.hours_per_day
-        extra = None
+        totals = self._month_booking_totals()
+        extra: list[SummarySegment] = booking_segments(totals, self._settings.hourly_rate)
         if self._forecast_plan is not None:
             rest = rest_in_month(self._forecast, self._booked_by_day(), self._year, self._month)
-            extra = forecast_segments(total_hours + rest, self._settings.hourly_rate)
+            first = date(self._year, self._month, 1)
+            last = date(self._year, self._month, calendar.monthrange(self._year, self._month)[1])
+            extra += forecast_segments(
+                total_hours + rest,
+                self._settings.hourly_rate,
+                extra_amount=sum(t.amount for t in totals) + self._booking_rest_amount(first, last),
+            )
         self._summary.show_calendar(
             len(booked), len(workdays), total_hours, target_hours, len(self._calendar.missing_workdays()), extra
         )
@@ -1306,11 +1337,16 @@ class MainWindow(QMainWindow):
             vat_rate=self._settings.vat_rate,
             extra=(
                 forecast_segments(
-                    summary.actual + self._year_view.total_plan, self._settings.hourly_rate, compact=True
+                    summary.actual + self._year_view.total_plan,
+                    self._settings.hourly_rate,
+                    compact=True,
+                    extra_amount=self._year_view.total_booking_amount
+                    + self._booking_rest_amount(date(self._year, 1, 1), date(self._year, 12, 31)),
                 )
                 if self._forecast_plan is not None
                 else None
             ),
+            booking=self._year_view.booking_totals,
         )
 
     # --- Planungsmodus ---------------------------------------------------
@@ -1345,6 +1381,9 @@ class MainWindow(QMainWindow):
                 "end": last.end,
                 "hours_per_day": last.hours_per_day,
                 "last_day_hours": last.last_day_hours,
+                "categories": self._settings.booking_categories,
+                "booking": last.booking,
+                "availability_per_day": self._settings.hours_per_day,
             }
         first = date(self._year, self._month, 1)
         month_end = date(self._year, self._month, calendar.monthrange(self._year, self._month)[1])
@@ -1354,6 +1393,9 @@ class MainWindow(QMainWindow):
             "end": max(start, month_end),
             "hours_per_day": self._settings.hours_per_day,
             "last_day_hours": None,
+            "categories": self._settings.booking_categories,
+            "booking": None,
+            "availability_per_day": self._settings.hours_per_day,
         }
 
     def set_forecast_plan(self, plan: ForecastPlan) -> None:
@@ -1363,7 +1405,8 @@ class MainWindow(QMainWindow):
         eine Meldung sagt warum - sonst haette der Klick keine sichtbare Wirkung.
         """
         holidays = HolidayService(self._settings.federal_state)
-        if not build_forecast(plan, holidays.is_workday, date.today()):
+        has_booking = plan.booking is not None and bool(build_booking_forecast(plan.booking, date.today()))
+        if not build_forecast(plan, holidays.is_workday, date.today()) and not has_booking:
             self._forecast_last = plan
             self._log.write("Forecast: kein Arbeitstag ab heute im gewählten Zeitraum.", Level.WARNING)
             self.show_toast("Kein Arbeitstag ab heute im gewählten Zeitraum.")
@@ -1375,7 +1418,102 @@ class MainWindow(QMainWindow):
             f"Forecast {plan.start:%d.%m.%Y} bis {plan.end:%d.%m.%Y}: {len(self._forecast)} Arbeitstage, "
             f"noch {format_number(rest)} h offen"
         )
+        category = self._planned_category()
+        booking_plan = self._booking_forecast()
+        if category is not None and booking_plan:
+            booking_rest = round(
+                sum(open_rest(h, self._booking_booked_by_day().get(d, 0.0)) for d, h in booking_plan.items()), 2
+            )
+            self._log.write(
+                f"Zusätzlich geplant: {category.label} an {len(booking_plan)} Tagen, "
+                f"{format_number(booking_rest)} h verfügbar, "
+                f"{format_number(booking_rest * category.factor)} h abgerechnet"
+            )
         self._commands.refresh("view.forecast")
+
+    # --- Buchungsarten --------------------------------------------------
+
+    def _booking_resolver(self) -> BookingResolver:
+        """Zuordnung der Buchungsarten nach den aktuellen Einstellungen."""
+        return BookingResolver(self._settings.booking_categories, self._settings.ticket_categories)
+
+    def _booking_fingerprint(self) -> tuple[object, ...]:
+        """Alles, was die Buchungsart eines Eintrags oder ihre Anzeige bestimmt."""
+        return (
+            tuple(self._settings.booking_categories),
+            tuple(sorted(self._settings.ticket_categories.items())),
+        )
+
+    def _apply_booking_categories(self) -> None:
+        """Ordnet Monat und Jahr neu zu und zeichnet alle Ansichten neu."""
+        if self._real_ts is not None:
+            self.set_timesheet(self._real_ts)
+        if self._year_ts is not None and self._year_loaded_for == self._year:
+            self._booking_resolver().assign(self._year_ts.days)
+            self._aggregate_year(self._display_ts(self._year_ts))
+        self._refresh_summary_bar()
+
+    def _booking_by_month(self, entries: list[WorklogEntry]) -> dict[int, tuple[CategoryTotal, ...]]:
+        """Summen der Buchungsarten je Monat aus Eintraegen mit eingetragener Art."""
+        by_month: dict[int, list[WorklogEntry]] = {}
+        for entry in entries:
+            by_month.setdefault(entry.date.month, []).append(entry)
+        categories = self._settings.booking_categories
+        rate = self._settings.hourly_rate
+        return {
+            month: summarize(group_by_day(month_entries), categories, rate).totals
+            for month, month_entries in by_month.items()
+        }
+
+    def _month_booking_totals(self) -> tuple[CategoryTotal, ...]:
+        """Summen der Buchungsarten im angezeigten Monat."""
+        if self._timesheet is None:
+            return ()
+        return summarize(self._timesheet.days, self._settings.booking_categories, self._settings.hourly_rate).totals
+
+    def _planned_category(self) -> BookingCategory | None:
+        """Buchungsart der Zusatzplanung, None ohne Zusatzplanung."""
+        plan = self._forecast_plan
+        if plan is None or plan.booking is None:
+            return None
+        return next((c for c in self._settings.booking_categories if c.key == plan.booking.category), None)
+
+    def _booking_forecast(self) -> dict[date, float]:
+        """Geplante tatsaechliche Zeit der Zusatzplanung je Tag."""
+        plan = self._forecast_plan
+        if plan is None or plan.booking is None or self._planned_category() is None:
+            return {}
+        return build_booking_forecast(plan.booking, date.today())
+
+    def _booking_booked_by_day(self) -> dict[date, float]:
+        """Schon gebuchte tatsaechliche Zeit der geplanten Buchungsart je Tag."""
+        category = self._planned_category()
+        if category is None:
+            return {}
+        booked: dict[date, float] = {}
+        for source in (self._year_ts, self._real_ts):
+            if source is None:
+                continue
+            per_day: dict[date, float] = {}
+            for entry in source.all_entries:
+                if entry.category == category.key:
+                    per_day[entry.date] = per_day.get(entry.date, 0.0) + entry.hours
+            # Der Monats-Zettel ist der frischere und geht vor.
+            booked.update({d: category.actual_hours(h) for d, h in per_day.items()})
+        return booked
+
+    def _booking_rest_amount(self, first: date, last: date) -> float:
+        """Betrag der noch offenen Zusatzplanung zwischen zwei Tagen (einschliesslich)."""
+        category = self._planned_category()
+        if category is None:
+            return 0.0
+        booked = self._booking_booked_by_day()
+        rest = sum(
+            open_rest(hours, booked.get(day, 0.0))
+            for day, hours in self._booking_forecast().items()
+            if first <= day <= last
+        )
+        return round(category.amount_for_actual(rest, self._settings.hourly_rate), 2)
 
     def _booked_by_day(self) -> dict[date, float]:
         """Gebuchte Stunden je Tag aus dem Jahres- und dem Monats-Zettel.
@@ -1383,13 +1521,16 @@ class MainWindow(QMainWindow):
         Der Monats-Zettel ist der frischere und geht vor.
         """
         booked: dict[date, float] = {}
+        # Nur normale Arbeit - die Arbeitsplanung fuellt nicht mit Rufbereitschaft auf.
         if self._year_ts is not None:
             for entry in self._year_ts.all_entries:
-                booked[entry.date] = booked.get(entry.date, 0.0) + entry.hours
+                if not entry.category:
+                    booked[entry.date] = booked.get(entry.date, 0.0) + entry.hours
         if self._real_ts is not None:
             month: dict[date, float] = {}
             for entry in self._real_ts.all_entries:
-                month[entry.date] = month.get(entry.date, 0.0) + entry.hours
+                if not entry.category:
+                    month[entry.date] = month.get(entry.date, 0.0) + entry.hours
             first, last = self._real_ts.date_from, self._real_ts.date_to
             booked = {d: h for d, h in booked.items() if not first <= d <= last}
             booked.update(month)
@@ -1414,6 +1555,10 @@ class MainWindow(QMainWindow):
         self._tree_model.set_forecast(self._forecast)
         self._apply_group_state()
         self._calendar.set_forecast(self._forecast)
+        category = self._planned_category()
+        self._calendar.set_booking_forecast(
+            {d: (category, h) for d, h in self._booking_forecast().items()} if category is not None else {}
+        )
         booked = self._booked_by_day()
         self._year_view.set_plan(
             {month: rest_in_month(self._forecast, booked, self._year, month) for month in range(1, 13)}
@@ -1487,6 +1632,7 @@ class MainWindow(QMainWindow):
             customers=self._customer_options(),
             default_customer=self._settings.default_customer,
             default_date=start,
+            categories=self._settings.booking_categories,
             parent=self,
         )
         if dialog.exec() != int(ManualEntryDialog.DialogCode.Accepted):
@@ -1511,6 +1657,7 @@ class MainWindow(QMainWindow):
             customers=self._customer_options(),
             default_customer=self._settings.default_customer,
             entry=current,
+            categories=self._settings.booking_categories,
             parent=self,
         )
         if dialog.exec() != int(ManualEntryDialog.DialogCode.Accepted):
@@ -2485,6 +2632,7 @@ class MainWindow(QMainWindow):
         """Aggregiert einen Jahres-Stundenzettel in die zwoelf Monatskacheln."""
         if not self._is_current(generation, _CHANNEL_YEAR):
             return
+        self._booking_resolver().assign(timesheet.days)
         self._year_ts = timesheet
         self._aggregate_year(self._display_ts(timesheet))
         self._set_status(f"Verbunden mit {self._host_label()}")
@@ -2497,7 +2645,10 @@ class MainWindow(QMainWindow):
         entries: dict[int, int] = {}
         manual: dict[int, float] = {}
         days: dict[int, set[date]] = {}
-        for entry in timesheet.all_entries:
+        # Soll, Kontingent und Top-Tickets sehen nur normale Arbeit, die
+        # Buchungsarten (Rufbereitschaft usw.) stehen getrennt daneben.
+        work = [entry for entry in timesheet.all_entries if not entry.category]
+        for entry in work:
             month = entry.date.month
             hours[month] = hours.get(month, 0.0) + entry.hours
             entries[month] = entries.get(month, 0) + 1
@@ -2506,9 +2657,10 @@ class MainWindow(QMainWindow):
             days.setdefault(month, set()).add(entry.date)
         booked = {month: len(dates) for month, dates in days.items()}
         by_month: dict[int, list[WorklogEntry]] = {}
-        for entry in timesheet.all_entries:
+        for entry in work:
             by_month.setdefault(entry.date.month, []).append(entry)
         top = {month: _top_tickets(es) for month, es in by_month.items()}
+        self._year_booking = self._booking_by_month(timesheet.all_entries)
         self._year_hours = hours
         self._year_entries = entries
         self._year_booked = booked
@@ -2518,6 +2670,7 @@ class MainWindow(QMainWindow):
         self._year_view.set_year(
             self._year, hours, entries, self._settings.hours_per_day, self._settings.federal_state,
             booked_days_by_month=booked, manual_by_month=manual, top_tickets_by_month=top,
+            booking_by_month=self._year_booking,
         )
         self._apply_forecast()
 
@@ -2661,8 +2814,11 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self._settings, self)
         if dialog.exec() != int(SettingsDialog.DialogCode.Accepted):
             return
+        booking_before = self._booking_fingerprint()
         self._settings = dialog.result_settings()
         self._settings.save()
+        if self._booking_fingerprint() != booking_before:
+            self._apply_booking_categories()
         self._apply_column_settings()
         self._apply_manual_color()
         self._apply_day_total_colors()
@@ -2793,11 +2949,13 @@ class MainWindow(QMainWindow):
         bis der Anwender sie besucht hat.
         """
         if timesheet is not None and timesheet.all_entries:
-            self._year_hours[self._month] = timesheet.total_hours
-            self._year_entries[self._month] = len(timesheet.all_entries)
-            self._year_booked[self._month] = len({e.date for e in timesheet.all_entries})
-            self._year_manual[self._month] = sum(e.hours for e in timesheet.all_entries if e.manual)
-            self._year_top[self._month] = _top_tickets(timesheet.all_entries)
+            work = [e for e in timesheet.all_entries if not e.category]
+            self._year_hours[self._month] = timesheet.work_hours
+            self._year_entries[self._month] = len(work)
+            self._year_booked[self._month] = len({e.date for e in work})
+            self._year_manual[self._month] = sum(e.hours for e in work if e.manual)
+            self._year_top[self._month] = _top_tickets(work)
+            self._year_booking.update(self._booking_by_month(timesheet.all_entries))
         self._year_view.set_year(
             self._year,
             self._year_hours,
@@ -2807,6 +2965,7 @@ class MainWindow(QMainWindow):
             booked_days_by_month=self._year_booked,
             manual_by_month=self._year_manual,
             top_tickets_by_month=self._year_top,
+            booking_by_month=self._year_booking,
         )
 
     def _on_day_selected(self, cell: DayCell) -> None:

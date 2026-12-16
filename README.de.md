@@ -153,6 +153,10 @@ Die Anwendung folgt dem hellen oder dunklen Erscheinungsbild und einer einstellb
   den Top-Tickets je Monat; jedes Ticket ist ein Link zum Detail-Dialog
 - **Planungsmodus** - Forecast für die nächsten Arbeitstage in Stundenzettel, Monat und Jahr
   (`Strg+Umschalt+F`), ohne Wochenenden und Feiertage, nur angezeigt und nie gespeichert
+- **Buchungsarten** - Tickets mit eigenem Faktor auf den Stundensatz, etwa Rufbereitschaft (25 %)
+  oder Notfalleinsatz (200 %). Getrennt ausgewiesen in Liste, Monat, Jahr, Summenleiste und
+  Export, ohne Einfluss auf Soll, Mehrarbeit und Jahreskontingent. Netto und Brutto bleiben die
+  Rechnungssumme über alle Töpfe
 - **Export in vier Formate** - das Format wählst Du im Speichern-Dialog:
   Excel (formatierter Stundenzettel mit Logo und Unterschriftszeile), PDF
   (Adobe-signierbar, Unicode-Schrift), JSON (vollständiger Datensatz zum
@@ -442,6 +446,36 @@ Tagesplan von 8 h, gerechnet werden 7,25 h. Die Summenleiste zeigt die Forecast-
 mit hinterlegtem Stundensatz, den Betrag netto. Ein zweiter Klick auf *Forecast* blendet die
 Planung wieder aus, der Dialog öffnet beim nächsten Mal mit denselben Werten. Gespeichert wird
 nichts, weder in Jira noch im Cache.
+
+Sind Buchungsarten eingerichtet (siehe nächster Abschnitt), plant das Feld **Zusätzlich** eine
+davon neben der Arbeit, etwa eine Rufbereitschaft über die Feiertage. Sie zählt jeden
+Kalendertag, auch Wochenenden und Feiertage, mit den Stunden je Tag aus den Einstellungen als
+Verfügbarkeit. Im Monat steht sie als "Plan Rufbereitschaft 8h", der Forecast-Betrag rechnet sie
+mit ihrem Faktor ein.
+
+### Buchungsarten (Rufbereitschaft, Notfalleinsatz)
+
+Manche Zeiten laufen über einen anderen Topf und einen anderen Satz. Eine Rufbereitschaft zu
+25 % des Stundensatzes heißt: vier Tage erreichbar kosten so viel wie ein Tag Arbeit. Ein
+Notfalleinsatz kann dagegen den doppelten Satz haben. Auf der Einstellungsseite
+**Buchungsarten** bekommt jede Art einen Namen, einen Faktor in Prozent und die Tickets, auf die
+sie gebucht wird. Alle anderen Tickets bleiben normale Arbeit.
+
+Für jede Art legst Du fest, was in Jira steht:
+
+- **Umgerechnete Stunden:** Jira enthält schon die Abrechnungsstunden zum Normalsatz. Bei 25 %
+  stehen für einen Tag Bereitschaft 2 h in Jira, die App zeigt daraus 8 h Verfügbarkeit.
+- **Tatsächliche Zeit:** Jira enthält die echte Zeit, der Betrag wird mit dem Faktor gerechnet.
+  3 h Einsatz bei 200 % ergeben 6 Abrechnungsstunden.
+
+Liste und gruppierte Ansicht zeigen die Zeile in der Kennfarbe der Art mit einem Kennzeichen wie
+"Rufbereitschaft (25 %, 8,00h)", die Tagessumme zählt nur Arbeit. Im Monat steht die
+Verfügbarkeit als eigene Zeile in der Kachel, ein Tag nur mit Rufbereitschaft gilt nicht als
+fehlend. Summenleiste und Jahresansicht weisen jede Art mit Tagen, Verfügbarkeit,
+Abrechnungsstunden und Betrag aus. Der Export bekommt die Spalte "Art", aber nur in Monaten, in
+denen eine Art vorkommt.
+
+Manuelle Einträge haben ein Feld **Art**, damit geht eine Rufbereitschaft auch ohne Ticket.
 
 ### Anonymisieren für Screenshots
 

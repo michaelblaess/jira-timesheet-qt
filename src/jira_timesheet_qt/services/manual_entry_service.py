@@ -33,6 +33,8 @@ class ManualEntry:
     customer: str = ""
     hours: float = 0.0
     entry_id: int = 0
+    # Schluessel der Buchungsart (Rufbereitschaft usw.), leer = normale Arbeit.
+    category: str = ""
     created_at: str = ""
     updated_at: str = ""
 
@@ -48,6 +50,7 @@ class ManualEntry:
             manual=True,
             manual_id=self.entry_id,
             customer=self.customer,
+            category=self.category,
         )
 
 
@@ -118,6 +121,7 @@ class ManualEntryService:
                 ticket      TEXT NOT NULL DEFAULT '',
                 summary     TEXT NOT NULL DEFAULT '',
                 customer    TEXT NOT NULL DEFAULT '',
+                category    TEXT NOT NULL DEFAULT '',
                 hours       REAL NOT NULL DEFAULT 0,
                 created_at  TEXT NOT NULL DEFAULT '',
                 updated_at  TEXT NOT NULL DEFAULT ''
@@ -130,6 +134,7 @@ class ManualEntryService:
         existing = {row[1] for row in conn.execute("PRAGMA table_info(manual_entries)")}
         for column, ddl in (
             ("customer", "ALTER TABLE manual_entries ADD COLUMN customer TEXT NOT NULL DEFAULT ''"),
+            ("category", "ALTER TABLE manual_entries ADD COLUMN category TEXT NOT NULL DEFAULT ''"),
             ("created_at", "ALTER TABLE manual_entries ADD COLUMN created_at TEXT NOT NULL DEFAULT ''"),
             ("updated_at", "ALTER TABLE manual_entries ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"),
         ):
@@ -145,7 +150,7 @@ class ManualEntryService:
         try:
             cursor = self.connect().execute(
                 """
-                SELECT id, entry_date, ticket, summary, customer, hours, created_at, updated_at
+                SELECT id, entry_date, ticket, summary, customer, category, hours, created_at, updated_at
                 FROM manual_entries
                 WHERE entry_date BETWEEN ? AND ?
                 ORDER BY entry_date, ticket, id
@@ -173,7 +178,7 @@ class ManualEntryService:
                 self.connect()
                 .execute(
                     """
-                SELECT id, entry_date, ticket, summary, customer, hours, created_at, updated_at
+                SELECT id, entry_date, ticket, summary, customer, category, hours, created_at, updated_at
                 FROM manual_entries WHERE id = ?
                 """,
                     (entry_id,),
@@ -215,14 +220,15 @@ class ManualEntryService:
             cursor = conn.execute(
                 """
                 INSERT INTO manual_entries
-                    (entry_date, ticket, summary, customer, hours, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (entry_date, ticket, summary, customer, category, hours, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry.entry_date.isoformat(),
                     entry.ticket,
                     entry.summary,
                     entry.customer,
+                    entry.category,
                     float(entry.hours),
                     now,
                     now,
@@ -244,7 +250,8 @@ class ManualEntryService:
             cursor = conn.execute(
                 """
                 UPDATE manual_entries
-                SET entry_date = ?, ticket = ?, summary = ?, customer = ?, hours = ?, updated_at = ?
+                SET entry_date = ?, ticket = ?, summary = ?, customer = ?, category = ?, hours = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -252,6 +259,7 @@ class ManualEntryService:
                     entry.ticket,
                     entry.summary,
                     entry.customer,
+                    entry.category,
                     float(entry.hours),
                     now,
                     entry.entry_id,
@@ -332,6 +340,7 @@ class ManualEntryService:
             ticket=str(row["ticket"] or ""),
             summary=str(row["summary"] or ""),
             customer=str(row["customer"] or ""),
+            category=str(row["category"] or ""),
             hours=float(row["hours"] or 0.0),
             created_at=str(row["created_at"] or ""),
             updated_at=str(row["updated_at"] or ""),

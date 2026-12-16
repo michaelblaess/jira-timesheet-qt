@@ -34,9 +34,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QToolTip, QWidget
 
+from jira_timesheet_qt.models.booking_category import BookingCategory
 from jira_timesheet_qt.models.timesheet import Timesheet, WorklogEntry
 from jira_timesheet_qt.services.forecast import open_rest
 from jira_timesheet_qt.services.holiday_service import HolidayService
+from jira_timesheet_qt.ui.booking_colors import category_qcolor, compact_hours
 from jira_timesheet_qt.ui.theme import Mode, Palette, palette_for
 
 _WEEKDAYS = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
@@ -90,6 +92,11 @@ class DayCell:
     holiday: str = ""
     # Planungsmodus: Tagesplan in Stunden, 0 = nicht geplant. Nur Anzeige.
     plan: float = 0.0
+    # Buchungsarten des Tages (Rufbereitschaft usw.) mit tatsaechlicher Zeit.
+    # Sie stehen NICHT in ``hours`` - die zaehlt nur normale Arbeit.
+    booking: list[tuple[BookingCategory, float]] = field(default_factory=list)
+    # Zusatzplanung einer Buchungsart an diesem Tag, auch am Wochenende.
+    booking_plan: tuple[BookingCategory, float] | None = None
 
     @property
     def plan_rest(self) -> float:
@@ -105,6 +112,28 @@ class DayCell:
     def is_workday(self) -> bool:
         """True fuer Arbeitstage ohne Feiertag."""
         return not self.is_weekend and not self.holiday
+
+
+def booking_lines(cell: DayCell) -> list[tuple[str, QColor, bool]]:
+    """Zeilen der Buchungsarten einer Kachel: Text, Farbe, kursiv (= geplant).
+
+    Args:
+        cell: Der Tag im Raster.
+
+    Returns:
+        Erst die gebuchten Arten ("Rufbereitschaft 8h"), dann die geplante
+        ("Plan Rufbereitschaft 8h"). Leer ausserhalb des Monats.
+    """
+    if not cell.in_month:
+        return []
+    lines = [
+        (f"{category.label} {compact_hours(hours)}", category_qcolor(category), False)
+        for category, hours in cell.booking
+    ]
+    if cell.booking_plan is not None:
+        category, hours = cell.booking_plan
+        lines.append((f"Plan {category.label} {compact_hours(hours)}", category_qcolor(category), True))
+    return lines
 
 
 class DayState(Enum):
@@ -147,7 +176,8 @@ def day_state(cell: DayCell, today: date, known: bool = True) -> DayState:
         return DayState.FUTURE
     if not known:
         return DayState.UNKNOWN
-    return DayState.BOOKED if cell.hours > 0 else DayState.MISSING
+    # Ein Tag mit Rufbereitschaft fehlt nicht, auch ohne normale Arbeit.
+    return DayState.BOOKED if cell.hours > 0 or cell.booking else DayState.MISSING
 
 
 @dataclass
@@ -336,6 +366,9 @@ class CalendarView(QWidget):
         self._hovered_ticket: WorklogEntry | None = None
         # Planungsmodus: Tagesplan je Datum, leer = keine Planung.
         self._forecast: dict[date, float] = {}
+        # Buchungsarten nach Schluessel und die Zusatzplanung einer Art je Tag.
+        self._categories: dict[str, BookingCategory] = {}
+        self._booking_forecast: dict[date, tuple[BookingCategory, float]] = {}
         self.setMinimumHeight(360)
         self.setMouseTracking(True)
 
@@ -366,16 +399,42 @@ class CalendarView(QWidget):
         self._cells = []
         for day in _grid_days(year, month):
             entries = by_day.get(day, [])
+            work = [e for e in entries if e.category not in self._categories]
             self._cells.append(
                 DayCell(
                     day=day,
                     in_month=day.month == month,
-                    hours=sum(e.hours for e in entries),
-                    entries=entries,
+                    hours=sum(e.hours for e in work),
+                    entries=work,
                     holiday=holidays.get_holiday_name(day),
                     plan=self._forecast.get(day, 0.0) if day.month == month else 0.0,
+                    booking=self._booking_of(entries),
+                    booking_plan=self._booking_forecast.get(day) if day.month == month else None,
                 )
             )
+        self.update()
+
+    def _booking_of(self, entries: list[WorklogEntry]) -> list[tuple[BookingCategory, float]]:
+        """Tatsaechliche Zeit je Buchungsart an einem Tag, in Reihenfolge der Arten."""
+        booked: dict[str, float] = {}
+        for entry in entries:
+            if entry.category in self._categories:
+                booked[entry.category] = booked.get(entry.category, 0.0) + entry.hours
+        return [
+            (category, category.actual_hours(booked[key]))
+            for key, category in self._categories.items()
+            if key in booked
+        ]
+
+    def set_categories(self, categories: list[BookingCategory]) -> None:
+        """Hinterlegt die Buchungsarten. Wirksam mit dem naechsten ``set_month``."""
+        self._categories = {category.key: category for category in categories}
+
+    def set_booking_forecast(self, plan: dict[date, tuple[BookingCategory, float]]) -> None:
+        """Setzt die Zusatzplanung einer Buchungsart (leer = keine)."""
+        self._booking_forecast = dict(plan)
+        for cell in self._cells:
+            cell.booking_plan = self._booking_forecast.get(cell.day) if cell.in_month else None
         self.update()
 
     def set_forecast(self, forecast: dict[date, float]) -> None:
@@ -581,7 +640,7 @@ class CalendarView(QWidget):
             border = QPen(QColor(p.accent), 2)
         elif state is DayState.TODAY:
             border = QPen(QColor(p.accent_hover), 2)
-        elif cell.plan > 0:
+        elif cell.plan > 0 or (cell.in_month and cell.booking_plan is not None):
             # Geplanter Tag: gestrichelt in der Akzentfarbe, wie in der TUI.
             border = QPen(QColor(p.accent), 1.5, Qt.PenStyle.DashLine)
         elif state is DayState.MISSING:
@@ -650,6 +709,16 @@ class CalendarView(QWidget):
             painter.setFont(font)
             painter.setPen(QColor(p.accent))
             painter.drawText(QPointF(area.x(), area.y() + metrics.ascent()), plan_label(cell.plan))
+            area.setTop(min(area.bottom(), area.top() + metrics.height() + 4))
+
+        for text, color, italic in booking_lines(cell):
+            font = scaled_font(self.font(), -1, bold=True)
+            font.setItalic(italic)
+            metrics = QFontMetricsF(font)
+            painter.setFont(font)
+            painter.setPen(color)
+            line = metrics.elidedText(text, Qt.TextElideMode.ElideRight, area.width())
+            painter.drawText(QPointF(area.x(), area.y() + metrics.ascent()), line)
             area.setTop(min(area.bottom(), area.top() + metrics.height() + 4))
 
         self._paint_rows(painter, area, cell, p)

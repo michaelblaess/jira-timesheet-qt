@@ -39,6 +39,11 @@ class TimesheetExporter(Protocol):
         ...
 
 
+def _category_labels(settings: Settings) -> dict[str, str]:
+    """Anzeigenamen der Buchungsarten nach Schluessel, fuer die Spalte "Art"."""
+    return {category.key: category.label for category in settings.booking_categories}
+
+
 def build_exporter(export_format: ExportFormat, settings: Settings) -> TimesheetExporter:
     """Baut den Exporter zu einem Format.
 
@@ -65,6 +70,7 @@ def build_exporter(export_format: ExportFormat, settings: Settings) -> Timesheet
             default_customer=settings.default_customer,
             mark_manual=settings.mark_manual_entries,
             manual_color=settings.manual_entry_color,
+            category_labels=_category_labels(settings),
         )
 
     if export_format.key == "pdf":
@@ -78,6 +84,7 @@ def build_exporter(export_format: ExportFormat, settings: Settings) -> Timesheet
             default_customer=settings.default_customer,
             mark_manual=settings.mark_manual_entries,
             manual_color=settings.manual_entry_color,
+            category_labels=_category_labels(settings),
         )
 
     if export_format.key == "json":
@@ -87,6 +94,7 @@ def build_exporter(export_format: ExportFormat, settings: Settings) -> Timesheet
             jira_host=settings.jira_host,
             hours_per_day=settings.hours_per_day,
             default_customer=settings.default_customer,
+            category_labels=_category_labels(settings),
         )
 
     if export_format.key == "markdown":
@@ -99,6 +107,7 @@ def build_exporter(export_format: ExportFormat, settings: Settings) -> Timesheet
             columns=settings.export_columns,
             default_customer=settings.default_customer,
             mark_manual=settings.mark_manual_entries,
+            category_labels=_category_labels(settings),
         )
 
     raise ValueError(f"Kein Exporter fuer Format {export_format.key}")

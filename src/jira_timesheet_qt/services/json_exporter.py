@@ -27,18 +27,26 @@ FASSUNG = 1
 class JsonExporter:
     """Schreibt den Stundenzettel als JSON-Datei."""
 
-    def __init__(self, jira_host: str = "", hours_per_day: float = 8.0, default_customer: str = "") -> None:
+    def __init__(
+        self,
+        jira_host: str = "",
+        hours_per_day: float = 8.0,
+        default_customer: str = "",
+        category_labels: dict[str, str] | None = None,
+    ) -> None:
         """Nimmt die Angaben entgegen, die nicht im Stundenzettel selbst stehen.
 
         Args:
             jira_host: Basisadresse von Jira, fuer die Ticket-Verweise.
             hours_per_day: Sollstunden je Arbeitstag.
             default_customer: Kunde fuer Eintraege ohne eigenen Kunden.
+            category_labels: Anzeigenamen der Buchungsarten nach Schluessel.
         """
 
         self._jira_host = jira_host.rstrip("/")
         self._hours_per_day = hours_per_day
         self._default_customer = default_customer
+        self._category_labels = dict(category_labels or {})
 
     @staticmethod
     def suggested_filename(timesheet: Timesheet) -> str:
@@ -150,6 +158,8 @@ class JsonExporter:
         daten: dict[str, object] = dict(asdict(entry))
         daten["date"] = entry.date.isoformat()
         daten["customer"] = entry.customer or self._default_customer
+        # Schluessel steht schon unter "category", dazu der lesbare Name.
+        daten["category_label"] = self._category_labels.get(entry.category, "")
         if self._jira_host and entry.ticket:
             daten["url"] = f"{self._jira_host}/browse/{entry.ticket}"
         return daten

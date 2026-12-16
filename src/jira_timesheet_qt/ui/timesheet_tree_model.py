@@ -28,9 +28,11 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QColor, QFont
 
+from jira_timesheet_qt.models.booking_category import BookingCategory
 from jira_timesheet_qt.models.export_column import ExportColumn, default_columns
 from jira_timesheet_qt.models.timesheet import Timesheet, WorklogEntry
 from jira_timesheet_qt.services.forecast import open_rest
+from jira_timesheet_qt.ui.booking_colors import category_qcolor
 from jira_timesheet_qt.ui.grid_columns import (
     HOUR_KEYS,
     GridColumn,
@@ -62,7 +64,13 @@ class _Group:
 
     @property
     def total(self) -> float:
-        return sum(entry.hours for entry in self.entries)
+        """Tagessumme normaler Arbeit - Buchungsarten zaehlen nicht gegen das Soll."""
+        return sum(entry.hours for entry in self.entries if not entry.category)
+
+    @property
+    def has_work(self) -> bool:
+        """True, wenn an diesem Tag normale Arbeit gebucht ist."""
+        return any(not entry.category for entry in self.entries)
 
 
 class _Node:
@@ -101,15 +109,30 @@ class TimesheetTreeModel(QAbstractItemModel):
         self._timesheet: Timesheet | None = None
         self._forecast: dict[date, float] = {}
         self._plan_color: QColor | None = None
+        # Buchungsarten nach Schluessel und die konfigurierten Spalten - "Art"
+        # erscheint nur, wenn ein Eintrag eine Buchungsart traegt.
+        self._categories: dict[str, BookingCategory] = {}
+        self._config_columns: list[ExportColumn] = default_columns()
 
     # --- Konfiguration -------------------------------------------------
 
     def set_columns(self, columns: list[ExportColumn], default_customer: str) -> None:
         """Setzt die sichtbaren Spalten und den Vorgabe-Kunden neu."""
         self.beginResetModel()
-        self._columns = build_columns(columns)
+        self._config_columns = list(columns)
+        self._columns = build_columns(columns, self._has_category())
         self._default_customer = default_customer
         self.endResetModel()
+
+    def set_categories(self, categories: list[BookingCategory]) -> None:
+        """Setzt die Buchungsarten fuer Spalte "Art", Kennzeichen und Farbe."""
+        self.beginResetModel()
+        self._categories = {category.key: category for category in categories}
+        self.endResetModel()
+
+    def _has_category(self) -> bool:
+        """True, wenn ein Eintrag des geladenen Stundenzettels eine Buchungsart traegt."""
+        return self._timesheet is not None and self._timesheet.has_category
 
     def _group_total_key(self) -> str:
         """In welcher Spalte die Gruppenzeile die Tagessumme zeigt."""
@@ -166,6 +189,7 @@ class TimesheetTreeModel(QAbstractItemModel):
         Plantag ohne Buchung wird eine eigene Gruppe mit nur der Planzeile.
         """
         self.beginResetModel()
+        self._columns = build_columns(self._config_columns, self._has_category())
         root = _Node("root", 0, None)
         timesheet = self._timesheet
         if timesheet is not None:
@@ -320,6 +344,8 @@ class TimesheetTreeModel(QAbstractItemModel):
             and self._day_over is not None
             and not total_elsewhere
             and is_day_total_cell(column.key, True)
+            # Ein reiner Bereitschaftstag hat keine Arbeit und damit kein Soll.
+            and group.has_work
         ):
             return self._day_over if group.total >= self._day_target else self._day_under
         return None
@@ -347,17 +373,20 @@ class TimesheetTreeModel(QAbstractItemModel):
             # Datum, Tag, KW und die Tagessumme stehen schon in der Gruppenzeile darueber.
             if column.key in ("date", "weekday", "week", "day_hours"):
                 return ""
-            return display_value(entry, column.key, day_total, self._default_customer)
+            return display_value(entry, column.key, day_total, self._default_customer, self._categories)
         if role == ENTRY_ROLE:
             return entry
         if role == SORT_ROLE:
-            return sort_value(entry, column.key, day_total, self._default_customer)
+            return sort_value(entry, column.key, day_total, self._default_customer, self._categories)
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return _alignment(column)
         if role == Qt.ItemDataRole.ForegroundRole:
             # Die Tagessumme traegt die Soll-Ist-Ampel und geht der Markierung vor.
             if self._day_over is not None and is_day_total_cell(column.key, False):
                 return self._day_over if day_total >= self._day_target else self._day_under
+            category = self._categories.get(entry.category)
+            if category is not None:
+                return category_qcolor(category)
             # Die Markierung manueller Eintraege bleibt den Zahlenspalten fern.
             if entry.manual and self._manual_color is not None and column.key not in HOUR_KEYS:
                 return self._manual_color

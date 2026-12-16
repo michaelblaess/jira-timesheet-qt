@@ -32,6 +32,7 @@ ERWARTETE_SEITEN = [
     "Netzwerk",
     "Export",
     "Spalten",
+    "Buchungsarten",
     "Arbeitszeit",
     "Tickets",
     "Mein Team",

@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from jira_timesheet_qt.models.booking_category import BookingCategory
 from jira_timesheet_qt.services.hours_parser import parse_hours
 from jira_timesheet_qt.services.manual_entry_service import ManualEntry
 
@@ -43,6 +44,7 @@ class ManualEntryDialog(QDialog):
         default_customer: str,
         entry: ManualEntry | None = None,
         default_date: date | None = None,
+        categories: Sequence[BookingCategory] = (),
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -90,6 +92,21 @@ class ManualEntryDialog(QDialog):
         self.customer.setCurrentText(entry.customer if entry else default_customer)
         form.addRow(self._label("Kunde"), self.customer)
 
+        # Buchungsart: normale Arbeit oder z.B. Rufbereitschaft ohne Ticket.
+        self.category = QComboBox()
+        self.category.setView(QListView())
+        self.category.setFixedWidth(FIELD_WIDTH)
+        self.category.addItem("Normale Arbeit", "")
+        for category in categories:
+            self.category.addItem(category.label, category.key)
+        current = entry.category if entry else ""
+        if current and self.category.findData(current) < 0:
+            # Eine inzwischen geloeschte Art bleibt beim Bearbeiten stehen -
+            # sonst verloere der Eintrag seinen Wert unbemerkt.
+            self.category.addItem(current, current)
+        self.category.setCurrentIndex(max(0, self.category.findData(current)))
+        form.addRow(self._label("Art"), self.category)
+
         self.hours = QLineEdit(self._format_hours(entry.hours) if entry else "")
         self.hours.setFixedWidth(FIELD_WIDTH)
         self.hours.setPlaceholderText("z.B. 3h 30m, 3:30 oder 3,5")
@@ -133,6 +150,7 @@ class ManualEntryDialog(QDialog):
             ticket=self.ticket.text().strip(),
             summary=self.summary.text().strip(),
             customer=self.customer.currentText().strip(),
+            category=str(self.category.currentData() or ""),
             hours=hours,
             entry_id=self._entry.entry_id if self._entry else 0,
         )

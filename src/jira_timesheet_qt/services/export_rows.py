@@ -13,9 +13,10 @@ Public API:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date
 
-from jira_timesheet_qt.models.export_column import ExportColumn
+from jira_timesheet_qt.models.export_column import CATEGORY_KEY, ExportColumn
 from jira_timesheet_qt.models.timesheet import TimesheetDay, WorklogEntry
 
 WEEKDAYS: tuple[str, ...] = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
@@ -50,6 +51,7 @@ def entry_values(
     day: TimesheetDay,
     is_first: bool,
     default_customer: str = "",
+    category_labels: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Zellwerte eines Worklog-Eintrags.
 
@@ -61,6 +63,7 @@ def entry_values(
             Kalenderwoche, Wochentag, Datum und Tagessumme - bei den weiteren
             Eintraegen bleiben diese Zellen leer, damit der Tag als Block lesbar ist.
         default_customer: Faellt ein, wenn der Eintrag selbst keinen Kunden traegt.
+        category_labels: Anzeigenamen der Buchungsarten nach Schluessel.
 
     Returns:
         Ein Wert je Spalte, leer wo die Spalte hier nichts zu zeigen hat.
@@ -73,6 +76,7 @@ def entry_values(
         "ticket": entry.ticket,
         "description": entry.summary,
         "customer": entry.customer or default_customer,
+        CATEGORY_KEY: (category_labels or {}).get(entry.category, ""),
         "hours": f"{entry.hours:.2f}",
         "day_hours": f"{day.total_hours:.2f}" if is_first else "",
     }

@@ -8,6 +8,7 @@ Seiten in einem QStackedWidget - dasselbe Muster wie im Hauptfenster.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt
@@ -34,6 +35,11 @@ from PySide6.QtWidgets import (
 from QAppFramework.settings import FELDBREITE, Appearance, SettingsDialogBase
 from QAppFramework.theme import Mode
 
+from jira_timesheet_qt.models.booking_category import (
+    BookingCategory,
+    JiraHours,
+    normalize_ticket,
+)
 from jira_timesheet_qt.models.export_column import ExportColumn, default_label
 from jira_timesheet_qt.models.settings import (
     Settings,
@@ -88,6 +94,40 @@ _STATES = (
     ("SH", "Schleswig-Holstein"),
     ("TH", "Thüringen"),
 )
+
+
+@dataclass
+class _CategoryFields:
+    """Die Eingabefelder einer Buchungsart; ``key`` ist None bei einer neuen Art."""
+
+    key: str | None
+    name: QLineEdit
+    factor: QDoubleSpinBox
+    jira: QComboBox
+    tickets: QLineEdit
+    # Ohne eigenes Feld - wird aus dem gespeicherten Stand uebernommen.
+    color: str
+
+
+def split_tickets(text: str) -> list[str]:
+    """Zerlegt eine Ticketliste an Komma und Leerraum, normalisiert, ohne Dubletten."""
+    tickets: list[str] = []
+    for part in text.replace(",", " ").split():
+        ticket = normalize_ticket(part)
+        if ticket and ticket not in tickets:
+            tickets.append(ticket)
+    return tickets
+
+
+def _category_key(label: str, taken: set[str]) -> str:
+    """Bildet einen festen Schluessel fuer eine neue Buchungsart aus dem Namen."""
+    base = "".join(ch if ch.isalnum() else "-" for ch in label.lower()).strip("-") or "art"
+    key = base
+    number = 2
+    while key in taken:
+        key = f"{base}-{number}"
+        number += 1
+    return key
 
 
 def _split(raw: str) -> list[str]:
@@ -152,7 +192,7 @@ class SettingsDialog(SettingsDialogBase):
         self.finished.connect(self._await_detect_worker)
 
     def eigene_seiten(self) -> Sequence[tuple[str, QWidget]]:
-        """Die acht Seiten dieser Anwendung.
+        """Die neun Seiten dieser Anwendung.
 
         Namen und Reihenfolge sind mit der Textual-Fassung abgeglichen - wer
         zwischen beiden wechselt, soll dieselben Reiter in derselben Folge
@@ -168,6 +208,7 @@ class SettingsDialog(SettingsDialogBase):
             ("Netzwerk", self._page_network()),
             ("Export", self._page_export()),
             ("Spalten", self._page_columns()),
+            ("Buchungsarten", self._page_booking()),
             ("Arbeitszeit", self._page_worktime()),
             ("Tickets", self._page_tickets()),
             ("Mein Team", self._page_team()),
@@ -1043,6 +1084,109 @@ class SettingsDialog(SettingsDialogBase):
         if chosen:
             self.logo_path.setText(chosen)
 
+    def _page_booking(self) -> QWidget:
+        """Buchungsarten mit eigenem Faktor und ihre Tickets."""
+        page, form = self.seite("Buchungsarten")
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.addRow(
+            self.hinweis(
+                "Tickets mit eigenem Faktor auf den Stundensatz, etwa Rufbereitschaft oder "
+                "Notfalleinsatz. Sie werden getrennt ausgewiesen und zählen nicht für Soll, "
+                "Mehrarbeit und Jahreskontingent. Alle anderen Tickets sind normale Arbeit. "
+                "Ein Block ohne Namen wird beim Speichern entfernt."
+            )
+        )
+        self._booking_form = form
+        self._booking_fields: list[_CategoryFields] = []
+        tickets: dict[str, list[str]] = {}
+        for ticket, key in self._settings.ticket_categories.items():
+            tickets.setdefault(key, []).append(ticket)
+        for category in self._settings.booking_categories:
+            self._add_category_block(category, tickets.get(category.key, []))
+        self._add_category_button = QPushButton("+ Buchungsart hinzufügen")
+        self._add_category_button.setProperty("variant", "secondary")
+        self._add_category_button.clicked.connect(lambda _checked=False: self._add_category_block(None, []))
+        form.addRow(self.beschriftung(""), self._add_category_button)
+        return page
+
+    def _add_category_block(self, category: BookingCategory | None, tickets: list[str]) -> None:
+        """Haengt den Block einer Buchungsart an - vor dem Hinzufuegen-Knopf, falls es ihn schon gibt."""
+        fields = _CategoryFields(
+            key=category.key if category is not None else None,
+            name=QLineEdit(category.label if category is not None else ""),
+            factor=QDoubleSpinBox(),
+            jira=QComboBox(),
+            tickets=QLineEdit(", ".join(tickets)),
+            color=category.color if category is not None else "",
+        )
+        fields.name.setFixedWidth(FIELD_WIDTH)
+        fields.name.setPlaceholderText("z.B. Rufbereitschaft")
+        fields.factor.setRange(1.0, 1000.0)
+        fields.factor.setDecimals(1)
+        fields.factor.setSuffix(" %")
+        fields.factor.setValue(category.factor * 100 if category is not None else 100.0)
+        fields.factor.setFixedWidth(FIELD_WIDTH)
+        fields.jira.addItem("Umgerechnete Stunden", JiraHours.BILLABLE.value)
+        fields.jira.addItem("Tatsächliche Zeit", JiraHours.ACTUAL.value)
+        mode = category.jira_hours.value if category is not None else JiraHours.ACTUAL.value
+        fields.jira.setCurrentIndex(max(0, fields.jira.findData(mode)))
+        fields.jira.setFixedWidth(FIELD_WIDTH)
+        fields.jira.setToolTip(
+            "Umgerechnet: In Jira stehen schon die Abrechnungsstunden zum Normalsatz, bei 25 % also "
+            "2 h für einen Tag Bereitschaft. Tatsächlich: In Jira steht die echte Zeit, der Betrag "
+            "wird mit dem Faktor gerechnet."
+        )
+        fields.tickets.setObjectName("ExpandingField")
+        fields.tickets.setPlaceholderText("ABC-123, ABC-456")
+        heading = QLabel(category.label if category is not None else "Neue Buchungsart")
+        heading.setObjectName("SidebarSection")
+        rows: list[tuple[QWidget, QWidget]] = [
+            (self.beschriftung(""), heading),
+            (self.beschriftung("Name"), fields.name),
+            (self.beschriftung("Faktor"), fields.factor),
+            (self.beschriftung("In Jira gebucht"), fields.jira),
+            (self.beschriftung("Tickets"), fields.tickets),
+        ]
+        # Der Hinzufuegen-Knopf steht immer in der letzten Zeile der Seite -
+        # neue Bloecke kommen davor. Beim Aufbau gibt es ihn noch nicht.
+        position = self._booking_form.rowCount()
+        if hasattr(self, "_add_category_button"):
+            position -= 1
+        for offset, (label, field_widget) in enumerate(rows):
+            self._booking_form.insertRow(position + offset, label, field_widget)
+        self._booking_fields.append(fields)
+        if category is None:
+            fields.name.setFocus()
+
+    def _booking_from_input(self) -> tuple[list[BookingCategory], dict[str, str]]:
+        """Liest Buchungsarten und Ticket-Zuordnung aus den Bloecken.
+
+        Ein Block ohne Namen gilt als entfernt. Steht ein Ticket in mehreren
+        Bloecken, gilt der letzte.
+        """
+        categories: list[BookingCategory] = []
+        assignment: dict[str, str] = {}
+        taken = {fields.key for fields in self._booking_fields if fields.key}
+        for fields in self._booking_fields:
+            label = fields.name.text().strip()
+            if not label:
+                continue
+            key = fields.key or _category_key(label, taken)
+            taken.add(key)
+            mode = fields.jira.currentData()
+            categories.append(
+                BookingCategory(
+                    key=key,
+                    label=label,
+                    factor=round(fields.factor.value() / 100, 4),
+                    jira_hours=JiraHours(mode) if isinstance(mode, str) else JiraHours.ACTUAL,
+                    color=fields.color,
+                )
+            )
+            for ticket in split_tickets(fields.tickets.text()):
+                assignment[ticket] = key
+        return categories, assignment
+
     def _page_columns(self) -> QWidget:
         page, form = self.seite("Spalten")
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -1216,6 +1360,7 @@ class SettingsDialog(SettingsDialogBase):
         s.perf_points_field = self.perf_points_field.text().strip()
         s.perf_days_per_point = self.perf_days_per_point.value()
         s.customers = self._customers_from_input()
+        s.booking_categories, s.ticket_categories = self._booking_from_input()
         s.export_columns = [
             ExportColumn(
                 key=key,

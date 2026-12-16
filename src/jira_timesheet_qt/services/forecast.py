@@ -19,6 +19,26 @@ from datetime import date, timedelta
 
 
 @dataclass(frozen=True)
+class BookingPlan:
+    """Zusaetzlich geplante Buchungsart, etwa eine Rufbereitschaft.
+
+    Anders als die Arbeitsplanung zaehlt sie jeden Kalendertag - eine
+    Rufbereitschaft liegt gerade an Wochenenden und Feiertagen.
+
+    Attributes:
+        category: Schluessel der Buchungsart.
+        start: Erster Tag.
+        end: Letzter Tag (einschliesslich).
+        hours_per_day: Tatsaechliche Zeit je Tag (Verfuegbarkeit).
+    """
+
+    category: str
+    start: date
+    end: date
+    hours_per_day: float
+
+
+@dataclass(frozen=True)
 class ForecastPlan:
     """Eingaben des Planungsdialogs.
 
@@ -27,12 +47,14 @@ class ForecastPlan:
         end: Letzter geplanter Tag (einschliesslich).
         hours_per_day: Geplante Stunden je Arbeitstag.
         last_day_hours: Abweichende Stunden am letzten Tag, None = wie alle anderen.
+        booking: Zusaetzlich geplante Buchungsart, None = keine.
     """
 
     start: date
     end: date
     hours_per_day: float
     last_day_hours: float | None = None
+    booking: BookingPlan | None = None
 
 
 def build_forecast(plan: ForecastPlan, is_workday: Callable[[date], bool], today: date) -> dict[date, float]:
@@ -57,6 +79,24 @@ def build_forecast(plan: ForecastPlan, is_workday: Callable[[date], bool], today
             if current == plan.end and plan.last_day_hours is not None:
                 hours = plan.last_day_hours
             forecast[current] = hours
+        current += timedelta(days=1)
+    return forecast
+
+
+def build_booking_forecast(plan: BookingPlan, today: date) -> dict[date, float]:
+    """Tagesplan einer Buchungsart: jeder Kalendertag ab heute.
+
+    Args:
+        plan: Zeitraum und Verfuegbarkeit je Tag.
+        today: Stichtag fuer "Vergangenheit".
+
+    Returns:
+        Geplante tatsaechliche Zeit je Tag.
+    """
+    forecast: dict[date, float] = {}
+    current = max(plan.start, today)
+    while current <= plan.end:
+        forecast[current] = plan.hours_per_day
         current += timedelta(days=1)
     return forecast
 

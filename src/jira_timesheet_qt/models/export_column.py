@@ -12,6 +12,8 @@ from dataclasses import dataclass
 # Schluessel der Beschreibungs-Spalte. Sie ist die Flex-Spalte und bekommt die
 # Breite, die die uebrigen aktiven Spalten uebrig lassen.
 DESCRIPTION_KEY = "description"
+# Schluessel der Spalte "Art" (Buchungsart: Rufbereitschaft usw.). Leer bei normaler Arbeit.
+CATEGORY_KEY = "category"
 
 
 @dataclass
@@ -51,6 +53,7 @@ COLUMN_DEFAULTS: tuple[ColumnDefault, ...] = (
     ColumnDefault("ticket", "Ticket", 12.0, 24.0),
     ColumnDefault(DESCRIPTION_KEY, "Beschreibung", 100.0, 100.0),
     ColumnDefault("customer", "Kunde", 20.0, 30.0),
+    ColumnDefault(CATEGORY_KEY, "Art", 18.0, 26.0),
     ColumnDefault("hours", "Aufwand (h)", 12.0, 25.0),
     ColumnDefault("day_hours", "Tagessumme (h)", 15.0, 25.0),
 )
@@ -113,6 +116,21 @@ def parse_columns(raw: object) -> list[ExportColumn]:
     return [
         stored.get(c.key, ExportColumn(key=c.key, label=c.label, enabled=True, visible=True)) for c in COLUMN_DEFAULTS
     ]
+
+
+def columns_for(columns: list[ExportColumn], has_category: bool) -> list[ExportColumn]:
+    """Laesst die Spalte "Art" weg, solange kein Eintrag eine Buchungsart traegt.
+
+    Sonst stuende in jedem normalen Monat eine leere Spalte im Stundenzettel.
+
+    Args:
+        columns: Die konfigurierten Spalten.
+        has_category: True, wenn mindestens ein Eintrag eine Buchungsart hat.
+
+    Returns:
+        Die Spalten, gegebenenfalls ohne "Art".
+    """
+    return list(columns) if has_category else [c for c in columns if c.key != CATEGORY_KEY]
 
 
 def visible_keys(columns: list[ExportColumn]) -> list[str]:

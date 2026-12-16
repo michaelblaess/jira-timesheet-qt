@@ -149,6 +149,10 @@ The application follows the light or dark theme and a configurable accent colour
   top tickets per month; every ticket is a link to its detail dialog
 - **Planning mode** - Forecast for the coming workdays in timesheet, month and year view
   (`Ctrl+Shift+F`), skipping weekends and holidays, only displayed and never saved
+- **Booking types** - Tickets with their own factor on the hourly rate, such as on-call duty
+  (25 %) or emergency work (200 %). Shown separately in list, month, year, summary bar and
+  export, without affecting target hours, overtime and the yearly quota. Net and gross remain the
+  invoice total across all budgets
 - **Export to four formats** - pick the format in the save dialog: Excel
   (formatted timesheet with logo and signature line), PDF (Adobe-signable,
   Unicode font), JSON (complete data set for further processing) and
@@ -424,6 +428,31 @@ Totals only count the open remainder: if you already booked 0.75 h on Monday, th
 the daily plan of 8 h and 7.25 h are counted. The summary bar shows the forecast hours and,
 with an hourly rate set, the net amount. Clicking *Forecast* again hides the plan, and the
 dialog reopens with the same values. Nothing is saved, neither in Jira nor in the cache.
+
+### Booking types (on-call duty, emergency work)
+
+Some time is paid from a different budget at a different rate. On-call duty at 25 % of the
+hourly rate means: four days of availability cost as much as one day of work. Emergency work, on
+the other hand, may be paid at double the rate. On the settings page **Booking types**
+(*Buchungsarten*) each type gets a name, a factor in percent and the tickets it is booked on. All
+other tickets stay regular work.
+
+For each type you decide what Jira holds:
+
+- **Converted hours:** Jira already holds the billable hours at the regular rate. At 25 %, one
+  day on call is 2 h in Jira, and the app shows 8 h of availability.
+- **Actual time:** Jira holds the real time, the amount is calculated with the factor. 3 h of
+  emergency work at 200 % make 6 billable hours.
+
+List and grouped view show the row in the type's colour with a tag such as
+"Rufbereitschaft (25 %, 8,00h)"; the daily total counts work only. The month shows the
+availability as its own line in the tile, and a day with nothing but on-call duty does not count
+as missing. Summary bar and year view list each type with days, availability, billable hours and
+amount. The export gets the column "Art" (type), but only in months in which a type occurs.
+
+Manual entries have a **Type** field, so on-call duty works without a ticket as well. In the
+planning mode the field **Additionally** plans a booking type next to the work, on every calendar
+day including weekends and holidays.
 
 ### Anonymizing for screenshots
 

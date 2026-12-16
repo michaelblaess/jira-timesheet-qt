@@ -35,6 +35,10 @@ class WorklogEntry:
     # Kunde/Kostenstelle. Bei Jira-Eintraegen leer; die Exporte fallen dann
     # auf die Einstellung default_customer zurueck.
     customer: str = ""
+    # Schluessel der Buchungsart (Rufbereitschaft, Notfalleinsatz), leer =
+    # normale Arbeit. Wird nach dem Laden aus der Ticket-Zuordnung gesetzt
+    # (services.booking) und NICHT im Jira-Cache abgelegt.
+    category: str = ""
 
 
 @dataclass
@@ -48,6 +52,16 @@ class TimesheetDay:
     def total_hours(self) -> float:
         """Summe aller Stunden des Tages."""
         return sum(entry.hours for entry in self.entries)
+
+    @property
+    def work_hours(self) -> float:
+        """Stunden normaler Arbeit, ohne Eintraege mit eigener Buchungsart."""
+        return sum(entry.hours for entry in self.entries if not entry.category)
+
+    @property
+    def has_work(self) -> bool:
+        """True, wenn an diesem Tag normale Arbeit gebucht ist."""
+        return any(not entry.category for entry in self.entries)
 
 
 @dataclass
@@ -64,6 +78,26 @@ class Timesheet:
     def total_hours(self) -> float:
         """Gesamtstunden ueber alle Tage."""
         return sum(day.total_hours for day in self.days)
+
+    @property
+    def work_hours(self) -> float:
+        """Stunden normaler Arbeit ueber alle Tage, ohne Buchungsarten."""
+        return sum(day.work_hours for day in self.days)
+
+    @property
+    def has_category(self) -> bool:
+        """True, wenn mindestens ein Eintrag eine Buchungsart (Rufbereitschaft usw.) traegt."""
+        return any(entry.category for day in self.days for entry in day.entries)
+
+    @property
+    def work_days(self) -> int:
+        """Anzahl Tage mit normaler Arbeit."""
+        return sum(1 for day in self.days if day.has_work)
+
+    @property
+    def average_work_hours(self) -> float:
+        """Durchschnittliche Stunden normaler Arbeit je Arbeitstag."""
+        return self.work_hours / self.work_days if self.work_days else 0.0
 
     @property
     def working_days(self) -> int:

@@ -24,10 +24,12 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QColor, QFont
 
+from jira_timesheet_qt.models.booking_category import BookingCategory
 from jira_timesheet_qt.models.export_column import DESCRIPTION_KEY, ExportColumn, default_columns
 from jira_timesheet_qt.models.timesheet import Timesheet, WorklogEntry
 from jira_timesheet_qt.services.forecast import open_rest
 from jira_timesheet_qt.services.hours_parser import parse_hours
+from jira_timesheet_qt.ui.booking_colors import category_qcolor
 from jira_timesheet_qt.ui.grid_columns import (
     HOUR_KEYS,
     GridColumn,
@@ -107,6 +109,12 @@ class TimesheetModel(QAbstractTableModel):
         self._plan_days: list[date] = []
         self._period: tuple[date, date] | None = None
         self._plan_color: QColor | None = None
+        # Buchungsarten nach Schluessel und die konfigurierten Spalten - "Art"
+        # erscheint nur, wenn ein Eintrag eine Buchungsart traegt.
+        self._categories: dict[str, BookingCategory] = {}
+        self._config_columns: list[ExportColumn] = default_columns()
+        # Tage mit normaler Arbeit - nur dort gilt die Soll-Ist-Ampel.
+        self._work_days: set[date] = set()
 
     # --- Konfiguration -------------------------------------------------
 
@@ -116,9 +124,20 @@ class TimesheetModel(QAbstractTableModel):
         Die Spaltenzahl kann sich aendern, deshalb ein voller Reset.
         """
         self.beginResetModel()
-        self._columns = build_columns(columns)
+        self._config_columns = list(columns)
+        self._columns = build_columns(columns, self._has_category())
         self._default_customer = default_customer
         self.endResetModel()
+
+    def set_categories(self, categories: list[BookingCategory]) -> None:
+        """Setzt die Buchungsarten fuer Spalte "Art", Kennzeichen und Farbe."""
+        self.beginResetModel()
+        self._categories = {category.key: category for category in categories}
+        self.endResetModel()
+
+    def _has_category(self) -> bool:
+        """True, wenn ein geladener Eintrag eine Buchungsart traegt."""
+        return any(entry.category for entry in self._entries)
 
     def column_keys(self) -> list[str]:
         """Schluessel der aktuell angezeigten Spalten, in Reihenfolge."""
@@ -157,9 +176,8 @@ class TimesheetModel(QAbstractTableModel):
         """Ersetzt den Inhalt durch die Eintraege eines Stundenzettels."""
         self.beginResetModel()
         self._entries = list(timesheet.all_entries) if timesheet is not None else []
-        self._day_totals = {}
-        for entry in self._entries:
-            self._day_totals[entry.date] = self._day_totals.get(entry.date, 0.0) + entry.hours
+        self._recount_days()
+        self._columns = build_columns(self._config_columns, self._has_category())
         self._period = (timesheet.date_from, timesheet.date_to) if timesheet is not None else None
         self._update_plan_days()
         self.endResetModel()
@@ -236,17 +254,23 @@ class TimesheetModel(QAbstractTableModel):
         day_total = self._day_totals.get(entry.date, 0.0)
 
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
-            return display_value(entry, column.key, day_total, self._default_customer)
+            return display_value(entry, column.key, day_total, self._default_customer, self._categories)
         if role == SORT_ROLE:
-            return sort_value(entry, column.key, day_total, self._default_customer)
+            return sort_value(entry, column.key, day_total, self._default_customer, self._categories)
         if role == ENTRY_ROLE:
             return entry
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return self._alignment(column)
         if role == Qt.ItemDataRole.ForegroundRole:
             # Die Tagessumme traegt die Soll-Ist-Ampel und geht der Markierung vor.
+            # Ein reiner Bereitschaftstag hat keine Arbeit und damit kein Soll.
             if self._day_over is not None and is_day_total_cell(column.key, False):
+                if entry.date not in self._work_days:
+                    return None
                 return self._day_over if day_total >= self._day_target else self._day_under
+            category = self._categories.get(entry.category)
+            if category is not None:
+                return category_qcolor(category)
             # Die Markierung manueller Eintraege bleibt den Zahlenspalten fern.
             if entry.manual and self._manual_color is not None and column.key not in HOUR_KEYS:
                 return self._manual_color
@@ -277,7 +301,7 @@ class TimesheetModel(QAbstractTableModel):
         if not apply_manual_edit(entry, self._columns[index.column()].key, value):
             return False
         # Eine geaenderte Stunde verschiebt auch die Tagessumme.
-        self._day_totals[entry.date] = sum(e.hours for e in self._entries if e.date == entry.date)
+        self._recount_days()
         self.dataChanged.emit(index, index)
         self.manual_edited.emit(entry)
         return True
@@ -302,6 +326,16 @@ class TimesheetModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ForegroundRole and self._plan_color is not None:
             return self._plan_color
         return None
+
+    def _recount_days(self) -> None:
+        """Tagessummen und Arbeitstage neu - nur normale Arbeit zaehlt gegen das Soll."""
+        self._day_totals = {}
+        self._work_days = set()
+        for entry in self._entries:
+            if entry.category:
+                continue
+            self._day_totals[entry.date] = self._day_totals.get(entry.date, 0.0) + entry.hours
+            self._work_days.add(entry.date)
 
     @staticmethod
     def _alignment(column: GridColumn) -> int:

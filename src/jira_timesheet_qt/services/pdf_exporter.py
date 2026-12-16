@@ -11,6 +11,7 @@ from fpdf import FPDF
 
 from jira_timesheet_qt.models.export_column import (
     ExportColumn,
+    columns_for,
     default_columns,
     pdf_column_widths,
 )
@@ -35,16 +36,20 @@ class PdfExporter:
         columns: list[ExportColumn] | None = None,
         default_customer: str = "",
         mark_manual: bool = True,
+        category_labels: dict[str, str] | None = None,
         manual_color: str = "FF0000",
     ) -> None:
         self._logo_path = logo_path
         self._jira_host = jira_host.rstrip("/")
         self._hours_per_day = hours_per_day
         self._default_customer = default_customer
+        # Anzeigenamen der Buchungsarten fuer die Spalte "Art".
+        self._category_labels = dict(category_labels or {})
         self._mark_manual = mark_manual
         self._manual_rgb = self._hex_to_rgb(manual_color)
         source = columns if columns is not None else default_columns()
-        self._columns = [c for c in source if c.enabled]
+        self._all_columns = [c for c in source if c.enabled]
+        self._columns = columns_for(self._all_columns, has_category=False)
         self._widths = pdf_column_widths(self._columns)
         # Rechtsbuendige Spalten (Zahlen).
         self._right_aligned = {"hours", "day_hours"}
@@ -76,6 +81,8 @@ class PdfExporter:
         dem Speichern-Dialog). Andernfalls wird ein Name in ``output_dir`` bzw.
         auf dem Desktop erzeugt.
         """
+        self._columns = columns_for(self._all_columns, timesheet.has_category)
+        self._widths = pdf_column_widths(self._columns)
         if output_path:
             filepath = output_path
         else:
@@ -244,7 +251,7 @@ class PdfExporter:
 
     def _entry_values(self, entry: WorklogEntry, day: TimesheetDay, is_first: bool) -> list[str]:
         """Zellwerte eines Worklog-Eintrags fuer die aktiven Spalten."""
-        return entry_values(self._columns, entry, day, is_first, self._default_customer)
+        return entry_values(self._columns, entry, day, is_first, self._default_customer, self._category_labels)
 
     @staticmethod
     def _hex_to_rgb(value: str) -> tuple[int, int, int]:

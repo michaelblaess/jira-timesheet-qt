@@ -13,6 +13,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from jira_timesheet_qt.models.booking_category import (
+    BookingCategory,
+    default_categories,
+    parse_categories,
+    parse_ticket_categories,
+)
 from jira_timesheet_qt.models.export_column import ExportColumn, default_columns, parse_columns
 
 logger = logging.getLogger(__name__)
@@ -192,6 +198,10 @@ class Settings:
     last_export_dir: str = ""
     # Auswahlliste fuer das Kunden-Feld im Dialog fuer manuelle Zeiten.
     customers: list[str] = field(default_factory=lambda: list(DEFAULT_CUSTOMERS))
+    # Buchungsarten mit eigenem Faktor (Rufbereitschaft, Notfalleinsatz) und
+    # welches Ticket zu welcher Art gehoert. Ohne Zuordnung ist alles Arbeit.
+    booking_categories: list[BookingCategory] = field(default_factory=default_categories)
+    ticket_categories: dict[str, str] = field(default_factory=dict)
 
     # --- Ticket-Ansichten ------------------------------------------------
     # Welcher Status welche Rolle hat, ist bewusst KEINE Konstante im Code:
@@ -297,6 +307,8 @@ class Settings:
         "preview_extra_fields",
         "default_customer",
         "customers",
+        "booking_categories",
+        "ticket_categories",
         "last_export_dir",
         "board_active_status",
         "board_backlog_status",
@@ -325,6 +337,7 @@ class Settings:
         data: dict[str, object] = {name: getattr(self, name) for name in self._FIELDS}
         # Spalten sind Dataclasses - fuer JSON in Dicts wandeln.
         data["export_columns"] = [column.to_dict() for column in self.export_columns]
+        data["booking_categories"] = [category.to_dict() for category in self.booking_categories]
         return data
 
     @staticmethod
@@ -431,6 +444,8 @@ class Settings:
                 preview_extra_fields=Settings._parse_str_list(data.get("preview_extra_fields")),
                 default_customer=str(data.get("default_customer", "Vertrieb")),
                 customers=Settings._parse_customers(data.get("customers")),
+                booking_categories=parse_categories(data.get("booking_categories")),
+                ticket_categories=parse_ticket_categories(data.get("ticket_categories")),
                 last_export_dir=str(data.get("last_export_dir", "")),
                 board_active_status=Settings._parse_str_list(data.get("board_active_status")),
                 board_backlog_status=Settings._parse_str_list(data.get("board_backlog_status")),

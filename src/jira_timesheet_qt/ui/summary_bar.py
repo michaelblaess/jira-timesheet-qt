@@ -12,6 +12,7 @@ Listen-Abschnitte liegt als reine Funktion daneben, damit sie ohne Qt testbar is
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QRectF, Qt
@@ -21,6 +22,9 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QWidget
 from jira_timesheet_qt.i18n import format_eur, format_number
 from jira_timesheet_qt.models.settings import Settings
 from jira_timesheet_qt.models.timesheet import Timesheet
+from jira_timesheet_qt.services.booking import CategoryTotal, summarize
+from jira_timesheet_qt.ui.booking_colors import compact_hours
+from jira_timesheet_qt.ui.grid_columns import DEFAULT_CATEGORY_COLOR
 from jira_timesheet_qt.ui.theme import Mode, palette_for
 
 
@@ -42,13 +46,13 @@ class SummarySegment:
 # gerechnet wird - bewusst als Formel, nicht mit den Live-Zahlen.
 _TOOLTIPS: dict[str, str] = {
     "Arbeitstage": "Arbeitstage im Zeitraum (Mo-Fr ohne Feiertage des Bundeslandes).",
-    "Ist": "Ist-Stunden: Summe aller tatsaechlich gebuchten Stunden.",
+    "Ist": "Ist-Stunden: Summe der gebuchten Stunden normaler Arbeit, ohne Buchungsarten wie Rufbereitschaft.",
     "davon manuell": "Anteil der Ist-Stunden, der manuell (ohne Jira) erfasst wurde.",
     "Soll": "Soll-Stunden: Arbeitstage x Stunden pro Tag aus den Einstellungen.",
     "Verbleibend": "Noch offen bis zum Soll: Soll minus Ist (nie negativ).",
     "Prognose": "Hochrechnung aufs Jahresende: Ist der abgelaufenen Monate + Soll der restlichen.",
     "Ø": "Durchschnittliche Stunden je gebuchtem Arbeitstag.",
-    "Netto": "Ist-Umsatz netto: Ist-Stunden x Stundensatz.",
+    "Netto": "Ist-Umsatz netto: Ist-Stunden x Stundensatz plus die Betraege der Buchungsarten.",
     "Brutto": "Ist-Umsatz brutto: Netto zuzueglich Mehrwertsteuer.",
     "Prognose Netto": "Prognostizierter Jahresumsatz netto: Prognose-Stunden x Stundensatz.",
     "Prognose Brutto": "Prognostizierter Jahresumsatz brutto: Prognose netto zuzueglich MwSt.",
@@ -86,13 +90,16 @@ def build_summary_segments(
     Returns:
         Liste der anzuzeigenden Abschnitte in fester Reihenfolge.
     """
-    total = timesheet.total_hours
-    manual = sum(entry.hours for entry in timesheet.all_entries if entry.manual)
+    # Soll/Ist, Durchschnitt und Differenz nur aus normaler Arbeit - die
+    # Buchungsarten kommen aus einem anderen Topf und stehen daneben.
+    split = summarize(timesheet.days, settings.booking_categories, settings.hourly_rate)
+    total = timesheet.work_hours
+    manual = sum(entry.hours for entry in timesheet.all_entries if entry.manual and not entry.category)
     target_hours = target_workdays * settings.hours_per_day
     diff = total - target_hours
 
     segments: list[SummarySegment] = [
-        _seg("Arbeitstage", str(timesheet.working_days)),
+        _seg("Arbeitstage", str(timesheet.work_days)),
         _seg("Ist", f"{format_number(total)} h"),
     ]
 
@@ -104,10 +111,12 @@ def build_summary_segments(
         sign = "+" if diff >= 0 else "-"
         segments.append(SummarySegment("", f"{sign}{format_number(abs(diff))} h", tooltip=_DIFF_TOOLTIP))
 
-    segments.append(_seg("Ø", f"{format_number(timesheet.average_hours)} h/Tag"))
+    segments.append(_seg("Ø", f"{format_number(timesheet.average_work_hours)} h/Tag"))
+    segments += booking_segments(split.totals, settings.hourly_rate)
 
     if settings.hourly_rate > 0:
-        netto = total * settings.hourly_rate
+        # Rechnungssumme ueber alle Toepfe: Arbeit plus Buchungsarten.
+        netto = split.total_amount
         brutto = netto * (1.0 + settings.vat_rate / 100.0)
         segments.append(_seg("Netto", format_eur(netto)))
         segments.append(_seg("Brutto", format_eur(brutto)))
@@ -115,13 +124,46 @@ def build_summary_segments(
     return segments
 
 
-def forecast_segments(total_hours: float, hourly_rate: float, compact: bool = False) -> list[SummarySegment]:
+def booking_segments(totals: Sequence[CategoryTotal], hourly_rate: float) -> list[SummarySegment]:
+    """Ein Abschnitt je Buchungsart: Tage, tatsaechliche Zeit, Abrechnungsstunden, Betrag.
+
+    Args:
+        totals: Summen je Buchungsart.
+        hourly_rate: Stundensatz, 0 = ohne Betrag.
+
+    Returns:
+        Die Abschnitte in der Kennfarbe der jeweiligen Art.
+    """
+    segments: list[SummarySegment] = []
+    for total in totals:
+        value = f"{total.days} T · {compact_hours(total.actual)} ({compact_hours(total.billable)})"
+        if hourly_rate > 0:
+            value += f" · {format_eur(total.amount)}"
+        segments.append(
+            SummarySegment(
+                total.category.label,
+                value,
+                (total.category.color or DEFAULT_CATEGORY_COLOR).lstrip("#"),
+                f"{total.category.label}: Tage · tatsächliche Zeit (Abrechnungsstunden) · Betrag netto. "
+                "Zählt nicht für Soll, Mehrarbeit und Jahreskontingent.",
+            )
+        )
+    return segments
+
+
+def forecast_segments(
+    total_hours: float,
+    hourly_rate: float,
+    compact: bool = False,
+    extra_amount: float = 0.0,
+) -> list[SummarySegment]:
     """Abschnitte des Planungsmodus: Forecast-Stunden und, mit Stundensatz, der Betrag netto.
 
     Args:
         total_hours: Gebucht plus offener Rest der Planung.
         hourly_rate: Stundensatz, 0 = kein Betrag.
         compact: Stunden und Betrag in einem Abschnitt - für die volle Leiste der Jahresansicht.
+        extra_amount: Betrag der Buchungsarten, der zum Forecast dazukommt.
 
     Returns:
         Die Abschnitte für die Leiste.
@@ -129,7 +171,7 @@ def forecast_segments(total_hours: float, hourly_rate: float, compact: bool = Fa
     hours = f"{format_number(total_hours)} h"
     if hourly_rate <= 0:
         return [_seg("Forecast", hours)]
-    netto = format_eur(total_hours * hourly_rate)
+    netto = format_eur(total_hours * hourly_rate + extra_amount)
     if compact:
         return [_seg("Forecast", f"{hours} / {netto}")]
     return [_seg("Forecast", hours), _seg("Forecast netto", netto)]
@@ -240,8 +282,8 @@ class SummaryBar(QWidget):
             return
         target = target_workdays * settings.hours_per_day
         segments = build_summary_segments(timesheet, settings, target_workdays) + list(extra or [])
-        self._render(self._colour_ist(segments, timesheet.total_hours, target))
-        self._set_ratio(timesheet.total_hours, target)
+        self._render(self._colour_ist(segments, timesheet.work_hours, target))
+        self._set_ratio(timesheet.work_hours, target)
 
     def show_calendar(
         self,
@@ -274,6 +316,7 @@ class SummaryBar(QWidget):
         hourly_rate: float = 0.0,
         vat_rate: float = 0.0,
         extra: list[SummarySegment] | None = None,
+        booking: Sequence[CategoryTotal] = (),
     ) -> None:
         """Jahr: Ist, davon manuell, Soll, Verbleibend, Prognose und die Umsatz-Summen.
 
@@ -289,10 +332,13 @@ class SummaryBar(QWidget):
             _seg("Verbleibend", f"{format_number(max(0.0, target - actual))} h"),
             _seg("Prognose", f"{format_number(forecast)} h"),
         ]
+        segments += booking_segments(booking, hourly_rate)
         if hourly_rate > 0:
             factor = 1.0 + vat_rate / 100.0
-            netto = actual * hourly_rate
-            forecast_netto = forecast * hourly_rate
+            # Die Toepfe der Buchungsarten kommen zu Ist und Prognose dazu.
+            booking_amount = sum(total.amount for total in booking)
+            netto = actual * hourly_rate + booking_amount
+            forecast_netto = forecast * hourly_rate + booking_amount
             segments += [
                 _seg("Netto", format_eur(netto)),
                 _seg("Brutto", format_eur(netto * factor)),
